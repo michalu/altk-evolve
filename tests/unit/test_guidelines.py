@@ -43,7 +43,7 @@ _GUIDELINE = {
 
 @pytest.mark.unit
 class TestParseGuidelineResponse:
-    """Repairs for the two ways models break the {"guidelines": [...]} output contract."""
+    """Repairs for the ways models break the {"guidelines": [...]} output contract."""
 
     def test_returns_guidelines_for_well_formed_response(self, caplog):
         with caplog.at_level(logging.INFO):
@@ -58,6 +58,95 @@ class TestParseGuidelineResponse:
         guidelines = parse_guideline_response(json.dumps([_GUIDELINE]), "standard")
         assert guidelines is not None
         assert guidelines[0].content == "Validate files before parsing"
+
+    def test_decodes_the_answer_sent_as_a_json_string(self, caplog):
+        """claude-sonnet-5 returns the whole answer encoded once more under its own key (#488)."""
+        raw = json.dumps({"guidelines": json.dumps({"guidelines": [_GUIDELINE]})})
+        with caplog.at_level(logging.INFO):
+            guidelines = parse_guideline_response(raw, "standard")
+        assert guidelines is not None
+        assert guidelines[0].content == "Validate files before parsing"
+        assert 'Recovered standard guideline response after repair: decoded "guidelines" from a JSON string.' in caplog.text
+
+    def test_decodes_a_list_sent_as_a_json_string(self):
+        raw = json.dumps({"guidelines": json.dumps([_GUIDELINE])})
+        guidelines = parse_guideline_response(raw, "standard")
+        assert guidelines is not None
+        assert guidelines[0].content == "Validate files before parsing"
+
+    def test_a_guidelines_string_that_is_not_json_is_still_rejected(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            assert parse_guideline_response(json.dumps({"guidelines": "Validate files before parsing"}), "standard") is None
+        # The error reported is the one for the reply as sent.
+        assert "Input should be a valid list" in caplog.text
+
+    def test_only_one_level_of_string_encoding_is_decoded(self):
+        raw = json.dumps({"guidelines": json.dumps({"guidelines": json.dumps([_GUIDELINE])})})
+        assert parse_guideline_response(raw, "standard") is None
+
+    def test_a_well_formed_decoded_answer_keeps_its_control_escapes(self):
+        r"""Decoded text that parses as it is gets the trust a response sent once does: its
+        \t is a tab. Nothing shows a lost backslash, and a real \n or \t can't be told
+        apart from one anyway."""
+        inner = '[{"content": "Open C:\\temp", "rationale": "r", "category": "strategy", "trigger": "t"}]'
+        guidelines = parse_guideline_response(json.dumps({"guidelines": inner}), "standard")
+        assert guidelines is not None
+        assert guidelines[0].content == "Open C:\temp"
+
+    def test_a_decoded_answer_with_a_real_newline_is_recovered(self):
+        """Encoded twice, a real newline in a step reads as \\n in the decoded text. It is
+        recovered, as it is when the same answer is sent once (#489 review)."""
+        inner = json.dumps({"guidelines": [{**_GUIDELINE, "implementation_steps": ["first line\nsecond line"]}]})
+        twice = parse_guideline_response(json.dumps({"guidelines": inner}), "standard")
+        once = parse_guideline_response(inner, "standard")
+        assert twice is not None and once is not None
+        assert twice[0].implementation_steps == once[0].implementation_steps == ["first line\nsecond line"]
+
+    def test_the_backslash_repair_applies_to_a_decoded_answer(self, caplog):
+        r"""LaTeX \( \) in the decoded text is repaired as it is in a response sent once."""
+        inner = '[{"content": "State bounds as \\( n \\le 10 \\)", "rationale": "r", "category": "strategy", "trigger": "t"}]'
+        with caplog.at_level(logging.INFO):
+            guidelines = parse_guideline_response(json.dumps({"guidelines": inner}), "standard")
+        assert guidelines is not None
+        assert guidelines[0].content == r"State bounds as \( n \le 10 \)"
+        assert 'decoded "guidelines" from a JSON string, escaping lone backslashes in it' in caplog.text
+
+    def test_discards_a_decoded_answer_whose_repair_leaves_an_ambiguous_escape(self, caplog):
+        r"""Text that needed the backslash repair shows the model not escaping backslashes, so
+        its remaining \t is as likely C:\temp as a tab: fail closed, as for a response sent once."""
+        inner = '[{"content": "Bound \\( x \\) in C:\\temp", "rationale": "r", "category": "strategy", "trigger": "t"}]'
+        with caplog.at_level(logging.WARNING):
+            assert parse_guideline_response(json.dumps({"guidelines": inner}), "standard") is None
+        assert "made its guidelines, sent as a string of JSON, parse" in caplog.text
+        assert "Recovered" not in caplog.text
+
+    def test_decoded_text_is_checked_when_the_response_needed_the_repair(self, caplog):
+        r"""When the response itself needed the backslash repair, its decoded text is suspect
+        too, though it parses as it is."""
+        raw = r'{"guidelines": "[{\"content\": \"Open C:\\temp\", \"rationale\": \"r\", \"category\": \"strategy\", \"trigger\": \"t\"}]", "note": "see \(x\)"}'
+        with caplog.at_level(logging.WARNING):
+            assert parse_guideline_response(raw, "standard") is None
+        assert "escaping lone backslashes made it parse" in caplog.text
+
+    @pytest.mark.parametrize("indent", [None, 2], ids=["compact", "pretty-printed"])
+    def test_a_decoded_answer_is_recovered_when_the_response_needed_the_repair(self, indent):
+        r"""Pretty-printed, the decoded JSON's indentation sits in the response's literal as \n.
+        That \n can't be a lost backslash, so it doesn't refuse the reply: the decoded text is
+        checked on its own instead (#489 review). Here the response holds a lone \( that needs
+        the repair, as does the text decoded from it."""
+        guideline = {**_GUIDELINE, "content": r"Bound \(x\)"}
+        inner = json.dumps({"guidelines": [guideline]}, indent=indent)
+        raw = json.dumps({"guidelines": inner}, indent=indent).replace("\\\\\\\\(", "\\(").replace("\\\\\\\\)", "\\)")
+        assert "\\(" in raw and "\\\\(" not in raw
+        guidelines = parse_guideline_response(raw, "standard")
+        assert guidelines is not None
+        assert guidelines[0].content == r"Bound \(x\)"
+
+    def test_a_decoded_answer_keeps_an_escaped_backslash(self):
+        inner = json.dumps([{**_GUIDELINE, "content": r"Open C:\temp"}])
+        guidelines = parse_guideline_response(json.dumps({"guidelines": inner}), "standard")
+        assert guidelines is not None
+        assert guidelines[0].content == r"Open C:\temp"
 
     def test_repairs_lone_backslashes(self):
         """LaTeX-style \\( \\) in a string value is not a valid JSON escape and fails to parse."""
@@ -467,6 +556,42 @@ class TestParseOpenaiAgentsTrajectory:
         # The context label is the only thing distinguishing the three pipelines in logs.
         assert "Recovered standard guideline response" in caplog.text
         assert "consistency" not in caplog.text
+
+    @patch("altk_evolve.llm.guidelines.guidelines.completion")
+    @patch("altk_evolve.llm.guidelines.guidelines.supports_response_schema", return_value=True)
+    @patch("altk_evolve.llm.guidelines.guidelines.get_supported_openai_params", return_value=["response_format"])
+    def test_generate_guidelines_recovers_an_answer_sent_as_a_json_string(self, _mock_params, _mock_schema, mock_completion, monkeypatch):
+        """With a response schema, the reply reaches Evolve's parser: LiteLLM is told not to
+        validate it, which would raise before the parser could repair it (#488)."""
+        monkeypatch.setattr("altk_evolve.config.evolve.evolve_config.segmentation_enabled", False)
+        mock_completion.return_value = _mock_completion_response({"guidelines": json.dumps({"guidelines": [_GUIDELINE]})})
+
+        results = generate_guidelines([{"role": "user", "content": "Fix CSV parsing"}])
+
+        assert results[0].guidelines[0].content == "Validate files before parsing"
+        _, kwargs = mock_completion.call_args
+        assert "response_format" in kwargs
+        assert kwargs.get("enable_json_schema_validation") is False
+
+    @patch("altk_evolve.llm.guidelines.guidelines.supports_response_schema", return_value=True)
+    @patch("altk_evolve.llm.guidelines.guidelines.get_supported_openai_params", return_value=["response_format"])
+    def test_generate_guidelines_recovers_with_litellms_global_check_on(self, _mock_params, _mock_schema, monkeypatch):
+        """A call that doesn't pass enable_json_schema_validation falls back to LiteLLM's
+        process-wide flag, so a host app that turns it on must not bring #488 back. This goes
+        through LiteLLM's real completion, with a mocked reply, so LiteLLM's own validator runs."""
+        import litellm
+
+        monkeypatch.setattr(litellm, "enable_json_schema_validation", True)
+        monkeypatch.setattr("altk_evolve.config.evolve.evolve_config.segmentation_enabled", False)
+        monkeypatch.setattr(guidelines_module.llm_settings, "guidelines_model", "gpt-4o")
+        monkeypatch.setattr(guidelines_module.llm_settings, "custom_llm_provider", None)
+        reply = json.dumps({"guidelines": json.dumps({"guidelines": [_GUIDELINE]})})
+        real_completion = litellm.completion
+        monkeypatch.setattr(guidelines_module, "completion", lambda *args, **kwargs: real_completion(*args, mock_response=reply, **kwargs))
+
+        results = generate_guidelines([{"role": "user", "content": "Fix CSV parsing"}])
+
+        assert results[0].guidelines[0].content == "Validate files before parsing"
 
 
 @pytest.mark.unit
@@ -904,27 +1029,47 @@ class TestOutcomePrompt:
         assert "**Evaluation detail:**\nExpected 19.99\n" in prompt
         assert "Return at most 3 corrective guidelines that would have prevented this failure, grounded in" in prompt
         assert "An empty list is better than generic advice" in prompt
+        assert "Return corrective guidelines that would have prevented this failure, grounded in" in prompt
+        assert "Make each guideline specific rather than generic" in prompt
         assert "leave out task IDs" in prompt
         assert "There is no evaluation" not in prompt
         assert "Consider positive patterns" not in prompt
         assert "did not contribute to the failure" not in prompt
 
-    def test_success_asks_only_for_non_obvious_patterns(self):
+    def test_success_asks_for_the_strategies_that_worked(self):
         generate_guidelines(self.MESSAGES, outcome=TrajectoryOutcome(success=True))
 
         prompt = self._prompt(self.mock_completion)
         assert "**Task Status:** SUCCEEDED" in prompt
-        assert "Return at most 2 guidelines" in prompt
-        assert "If the agent succeeded without struggle, return an empty list." in prompt
+        assert "Return guidelines capturing the strategies and steps that made it succeed" in prompt
         assert "Failed checks" not in prompt
         assert "Evaluation detail" not in prompt
         assert "corrective" not in prompt
+
+    @pytest.mark.parametrize("outcome", [None, TrajectoryOutcome(success=True), TrajectoryOutcome(success=False)])
+    def test_rules_render_in_their_own_section(self, outcome):
+        generate_guidelines(self.MESSAGES, rules="Never refund an order twice.", outcome=outcome)
+
+        prompt = self._prompt(self.mock_completion)
+        assert "# Rules and Constraints\n" in prompt
+        assert "Every guideline must be consistent with them." in prompt
+        assert "Never refund an order twice." in prompt
+        assert "# Supporting Conversation History" not in prompt
+
+    def test_long_rules_are_not_truncated(self):
+        rules = "Rule. " * 5000 + "Final rule: never refund twice."
+        generate_guidelines(self.MESSAGES, rules=rules)
+
+        prompt = self._prompt(self.mock_completion)
+        assert rules in prompt
+        assert "[truncated]" not in prompt
 
     def test_failure_without_checks_or_detail_is_not_told_to_ground_in_them(self):
         generate_guidelines(self.MESSAGES, outcome=TrajectoryOutcome(success=False))
 
         prompt = self._prompt(self.mock_completion)
         assert "Return at most 3 corrective guidelines that would have prevented this failure.\n" in prompt
+        assert "Return corrective guidelines that would have prevented this failure.\n" in prompt
         assert "grounded in" not in prompt
 
     def test_outcome_inputs_are_bounded(self):
@@ -947,16 +1092,14 @@ class TestOutcomePrompt:
         assert "y" * 501 not in prompt
         assert "- short check\n" in prompt
 
-    @pytest.mark.parametrize(("success", "limit"), [(False, 3), (True, 2)])
-    def test_outcome_limits_are_enforced(self, success, limit, caplog):
+    @pytest.mark.parametrize("success", [False, True])
+    def test_outcome_guidelines_are_not_capped(self, success):
         payload = {"guidelines": [{**_GUIDELINE, "content": f"guideline {i}"} for i in range(5)]}
         self.mock_completion.return_value = _mock_completion_response(payload)
 
-        with caplog.at_level(logging.INFO):
-            results = generate_guidelines(self.MESSAGES, outcome=TrajectoryOutcome(success=success))
+        results = generate_guidelines(self.MESSAGES, outcome=TrajectoryOutcome(success=success))
 
-        assert [g.content for g in results[0].guidelines] == [f"guideline {i}" for i in range(limit)]
-        assert f"Keeping the first {limit} of 5" in caplog.text
+        assert [g.content for g in results[0].guidelines] == [f"guideline {i}" for i in range(5)]
 
     @pytest.mark.parametrize("success", [False, True])
     def test_outcome_prompt_keeps_the_quality_threshold(self, success):
@@ -966,7 +1109,10 @@ class TestOutcomePrompt:
         prompt = self._prompt(self.mock_completion)
         assert "\n\n# Quality threshold\n" in prompt
         assert "Self-reported success is not evidence of a successful operation." in prompt
-        assert 'If nothing meets this threshold, return {"guidelines": []}.' in prompt
+        threshold = 'Return {"guidelines": []} only if the trajectory contains nothing beyond the excluded items above'
+        unpreventable = ", or if no action by the agent could have prevented the failure."
+        # Only a failure may be one no action could have prevented.
+        assert threshold + ("." if success else unpreventable) in prompt
 
     def test_success_with_nothing_new_returns_no_guidelines(self):
         self.mock_completion.return_value = _mock_completion_response({"guidelines": []})
@@ -994,6 +1140,12 @@ class TestOutcomePrompt:
         # A segment that had nothing to do with the failure may return nothing.
         allows_empty = "evaluation detail above. If this part of the trajectory did not contribute to the failure, return an empty list.\n"
         assert all(allows_empty in p for p in prompts)
+        # The quality threshold repeats the exception rather than contradicting it.
+        assert all(
+            "excluded items above, or if this part of the trajectory did not contribute to the failure, "
+            "or if no action by the agent could have prevented the failure." in p
+            for p in prompts
+        )
 
 
 @pytest.mark.unit

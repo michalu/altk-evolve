@@ -19,7 +19,8 @@ These are all the tools the agent could call, including ones it did not use. A g
 # Supporting Conversation History
 Use this history to interpret the new steps below, not as additional steps to learn from.
 {{supporting_context}}
-{% endif %}
+{% endif %}{% if rules_section %}
+{{rules_section}}{% endif %}
 
 # Agent Trajectory
 {% if show_observations %}Each step is labelled. "Action" is a tool call the agent made; "Observation" is what a tool returned, which is the evidence; "Reasoning" is the agent's own text, which is its interpretation and may be wrong.{% if show_user_messages %} "User" is a later message from the user in the same session.{% endif %}
@@ -37,6 +38,14 @@ Use this history to interpret the new steps below, not as additional steps to le
 7. Never return a guideline that tells the agent to do what the evaluation criticises. When a tool result in the trajectory seems to justify that behavior (for example, the tools show a state that differs from what the user reported, and the evaluation faults the agent for disputing the user), write the guideline for the behavior the evaluation expected, and at most tell the agent to mention the conflicting tool result alongside it.
 7a. Every guideline must say what the agent should do or say, not only what to avoid. A guideline made only of prohibitions ("don't dispute", "don't repeat") leaves the agent without the expected step. When the evaluation expected a specific closing statement or step (for example, confirming the final state to the user), name it in the guideline.
 8. Each guideline should have:
+{% if outcome %}{% if outcome.success %}1. The task succeeded. Return guidelines capturing the strategies and steps that made it succeed, so an agent facing a similar task can repeat them.
+2. Focus on what the agent did right: how it found the information it needed, which checks or confirmations it made, and the order it took actions in.
+{% else %}1. The task failed. Return corrective guidelines that would have prevented this failure{% if failed_checks or detail %}, grounded in the failed checks and evaluation detail above{% endif %}.{% if segmented %}{# Added in #351 review, not yet evaluated: compare guideline yield and quality on segmented failed runs with and without this clause. #} If this part of the trajectory did not contribute to the failure, return an empty list.{% endif %}
+2. Identify the step where the agent went wrong, and state what it should have done instead.
+{% endif %}3. Make each guideline specific rather than generic, e.g. name the concrete action to take instead of "be careful" or "double-check your work".
+4. Write each guideline as an imperative instruction about a specific behavior.
+5. Make guidelines generalize to similar tasks: leave out task IDs, people's names, record IDs, amounts, and other values specific to this task.
+6. Each guideline should have:
    - A clear, concise description (content)
    - The purpose/benefit of following it
    - The category: "strategy", "recovery", or "optimization"
@@ -69,7 +78,7 @@ Use this history to interpret the new steps below, not as additional steps to le
    - Handled errors or unexpected responses
 {% endif %}
 # Quality threshold
-Generate a guideline only when the trajectory supports a concrete, non-trivial lesson that would change how an agent handles a similar task. Identify the situation, the action to take or avoid, and the evidence for its benefit. Do not invent a lesson to fill the output.
+{% if outcome %}Each guideline should state a concrete lesson that would help an agent handle a similar task. Identify the situation, the action to take or avoid, and the evidence for it in the trajectory.{% else %}Generate a guideline only when the trajectory supports a concrete, non-trivial lesson that would change how an agent handles a similar task. Identify the situation, the action to take or avoid, and the evidence for its benefit. Do not invent a lesson to fill the output.{% endif %}
 
 Exclude:
 - Greetings, acknowledgements, confirmations, offers of further help, and paraphrases of the assistant's response.
@@ -77,7 +86,7 @@ Exclude:
 - Personal facts or preferences by themselves; these are facts, not task-execution guidelines.
 - Claims that something was saved, remembered, or completed based only on the assistant saying so. Self-reported success is not evidence of a successful operation.
 
-A routine exchange or a confident answer does not by itself contain a reusable lesson. Uncertainty alone does not establish one either. If nothing meets this threshold, return {"guidelines": []}. An empty list is a valid and preferred result over low-value guidelines, including when a structured response schema is supplied.
+{% if outcome %}Return {"guidelines": []} only if the trajectory contains nothing beyond the excluded items above{% if not outcome.success %},{% if segmented %} or if this part of the trajectory did not contribute to the failure,{% endif %} or if no action by the agent could have prevented the failure{% endif %}.{% else %}A routine exchange or a confident answer does not by itself contain a reusable lesson. Uncertainty alone does not establish one either. If nothing meets this threshold, return {"guidelines": []}. An empty list is a valid and preferred result over low-value guidelines, including when a structured response schema is supplied.{% endif %}
 
 
 # Conditional guidelines

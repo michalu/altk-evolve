@@ -21,6 +21,18 @@ def _analysis_defaults() -> dict:
     return cast(dict, yaml.safe_load(path.read_text()))
 
 
+def _evolve_config():
+    from altk_evolve.config.evolve import evolve_config
+
+    return evolve_config
+
+
+def _llm_settings():
+    from altk_evolve.config.llm import llm_settings
+
+    return llm_settings
+
+
 class GuidelineConfig(GuidelineRuntime):
     guidelines_mode: Literal["standard", "consistency", "all"] = "standard"
     consistency_method: Literal["fast", "accurate"] = "fast"
@@ -35,6 +47,9 @@ class GuidelineConfig(GuidelineRuntime):
         default_factory=lambda: GuidelineRuntime.from_settings().trajectory_include_user_messages
     )
     guidelines_require_evidence: bool = Field(default_factory=lambda: GuidelineRuntime.from_settings().guidelines_require_evidence)
+    # Each default reads only its own setting. Building a whole runtime from the environment would
+    # also bring along, and fail on, settings this profile overrides.
+    guidelines_prompt: str = Field(default_factory=lambda: _evolve_config().guidelines_prompt)
 
     # Keys added since GuidelineProcessor version "1" was first published, mapped to the
     # behaviour of a revision stored without them, so ProcessingManager.resolve() can still
@@ -44,10 +59,37 @@ class GuidelineConfig(GuidelineRuntime):
         "trajectory_max_steps": 50,
         "trajectory_max_step_chars": 2000,
         "trajectory_tail_steps": 0,
+<<<<<<< HEAD
         "trajectory_include_tool_results": False,
         "trajectory_include_user_messages": False,
         "guidelines_require_evidence": False,
+=======
+        # Added together: both default to no-op so a revision stored before these
+        # fields existed replays identically with these values filled in.
+        "extra_analysis_sentence": None,
+        # Stored as list even though the model type is `tuple[str, ...]`: the serialized
+        # manifest coerces tuples to lists, so the back-fill must write what a validated
+        # manifest would produce — else the identity check at the end of resolve() fails.
+        "extra_instructions": [],
+        "guidelines_prompt": "default",
+>>>>>>> origin/main
     }
+
+    @model_validator(mode="after")
+    def _check_prompt(self):
+        # Only the standard generator renders guidelines_prompt; a consistency-only profile
+        # records it without using it, so a bad name there must not block the profile.
+        if self.guidelines_mode in ("standard", "all"):
+            from altk_evolve.config.guideline_prompts import resolve_guidelines_prompt
+
+            try:
+                resolve_guidelines_prompt(self.guidelines_prompt)
+            except ValueError as e:
+                if "guidelines_prompt" in self.model_fields_set:
+                    raise
+                # Not set by this profile: the name came from the environment.
+                raise ValueError(f"EVOLVE_GUIDELINES_PROMPT={self.guidelines_prompt!r} is not a usable prompt: {e}") from e
+        return self
 
     @model_validator(mode="after")
     def capture_analysis(self):

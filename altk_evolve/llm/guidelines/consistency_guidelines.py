@@ -1,4 +1,4 @@
-from altk_evolve.llm.guidelines.context import render_supporting_context
+from altk_evolve.llm.guidelines.context import render_rules, render_supporting_context
 import json
 import logging
 from collections.abc import Callable
@@ -154,13 +154,36 @@ def _classify_step_response(msg: dict) -> tuple[str, Any]:
     return "other", content if content is not None else ""
 
 
+def _prefix_with_rules(prefix: list[dict], rules: str | None) -> list[dict]:
+    """Put rules at the start of a replay prefix without adding a second system message.
+
+    Some providers and chat templates reject a second or non-leading system message, and
+    many trajectories already open with their own system prompt (in messages or in
+    context_messages). When the prefix starts with a system message, the rules are merged
+    into it, ahead of its content; otherwise they become a new leading system message.
+    """
+    if not rules:
+        return prefix
+    first = prefix[0] if prefix else None
+    if first and first.get("role") == "system":
+        content = first.get("content")
+        if isinstance(content, str):
+            return [{**first, "content": f"{rules}\n\n{content}" if content else rules}, *prefix[1:]]
+        if isinstance(content, list):
+            return [{**first, "content": [{"type": "text", "text": rules}, *content]}, *prefix[1:]]
+    return [{"role": "system", "content": rules}, *prefix]
+
+
 def transform_trajectory_to_IR(trajectory: dict) -> dict:
     """Transform a trajectory into Intermediate Representation for the consistency analyzer.
 
     Produces a task + list-of-steps structure where each step carries the messages
     that preceded it, the assistant's raw response, and the LLM params used.
     context_messages seeds each replay prefix in its original roles/order, but
-    only assistant turns in messages receive step numbers and are scored.
+    only assistant turns in messages receive step numbers and are scored. rules,
+    when set, lead each step's prefix: they are merged into the prefix's leading system
+    message when there is one, and become a new leading system message otherwise, so a
+    prefix never carries a second or non-leading system message (see _prefix_with_rules).
 
     Steps are named with an "OpenAIAgent" prefix when the trajectory carries a real OpenAI
     tools JSON schema (`trajectory["tools"]` populated) — meaning its tool_calls came from
@@ -185,6 +208,7 @@ def transform_trajectory_to_IR(trajectory: dict) -> dict:
 
     steps: list[dict] = []
     step_number = 0
+    rules = trajectory.get("rules")
     current_messages: list[dict] = list(context_messages)
 
     for msg in messages:
@@ -215,7 +239,7 @@ def transform_trajectory_to_IR(trajectory: dict) -> dict:
                 "step_number": step_number,
                 "raw_response": raw_response,
                 "raw_response_type": raw_response_type,
-                "messages": _drop_non_input_message_keys(_strip_orphaned_tool_messages(current_messages.copy())),
+                "messages": _prefix_with_rules(_drop_non_input_message_keys(_strip_orphaned_tool_messages(current_messages.copy())), rules),
                 "llm_params": {"model": model},
             }
             # Pass the tool schemas for all OpenAIAgent steps, not only tool_calls steps.
@@ -321,19 +345,28 @@ def format_trajectory_data(
     config: Optional[dict] = None,
 ) -> str:
     """Render assistant steps (optionally scoped to step_range) into the text block the
-    accurate-method prompt embeds, marking each step ⚠️ HIGH/ELEVATED UNCERTAINTY per the
-    high_uncertainty_threshold in config (falling back to the DEFAULT_* module constant).
+    accurate-method prompt embeds, marking each step ⚠️ HIGH UNCERTAINTY or ⚠️ UNCERTAINTY
+    per the high_uncertainty_threshold in config (falling back to the DEFAULT_* module constant).
 
     The most-uncertain steps at or above the threshold are marked HIGH, up to
-    HIGH_MARKER_CAP of them. When no step clears the threshold, the single most-uncertain
-    step is marked ELEVATED instead, provided its score is non-zero — so any trajectory with
-    measurable uncertainty *among its first MAX_RENDERED_STEPS steps* carries at least one
-    marker. Uncertainty on a later step cannot be marked, because that step is never
-    rendered; the caller's skip gate applies the same window so such a trajectory is skipped
-    rather than generated with no markers at all.
+    HIGH_MARKER_CAP of them. Every other step with non-zero uncertainty — including HIGH
+    overflows past the cap — gets the generic ⚠️ UNCERTAINTY tier, with the raw score
+    embedded in the marker so the generator can still rank by magnitude. Zero is the only
+    score that renders unmarked; the UNCERTAINTY tier is deliberately uncapped so secondary
+    flaps and HIGH overflows stay visible.
 
-    Both limits keep the markers doing their job: they direct the model's attention, and a
-    trajectory marked end to end conveys no more than one marked nowhere.
+    Trade-off: with a noisy similarity metric (e.g. sbert embeddings on trivial rewordings),
+    nearly every reasoning step may carry a marker. That is accepted: the marker's embedded
+    score lets the generator discriminate what's actionable, and dropping low-score markers
+    at the renderer would hide the signal from the generator entirely. A caller that wants
+    a tighter floor should pre-filter `consistency_data["step_uncertainties"]` or raise the
+    metric's own threshold.
+
+    Uncertainty on a step outside the first MAX_RENDERED_STEPS cannot be marked, because
+    that step is never rendered; the caller's skip gate applies the same window so a
+    trajectory kept alive by only an out-of-window step is skipped rather than generated
+    with no markers at all. The window clamp also decides the tier when HIGH slots are
+    contested between in-window and out-of-window steps.
     """
     config = config or {}
     high_uncertainty_threshold = config.get("high_uncertainty_threshold", DEFAULT_HIGH_UNCERTAINTY_THRESHOLD)
@@ -345,22 +378,22 @@ def format_trajectory_data(
         step_uncertainties = {k: v for k, v in step_uncertainties.items() if start <= k <= end}
 
     # Same window the loop below renders. Without this an out-of-window step can win a HIGH
-    # slot — or the single ELEVATED slot — and then never render, so a trajectory kept alive
-    # by an in-window step generates with no marker at all. With equal scores `sorted` is
-    # stable, which made insertion order decide whether a marker appeared.
+    # slot and then never render, so a trajectory kept alive by an in-window step generates
+    # with no marker at all. With equal scores `sorted` is stable, which made insertion
+    # order decide whether a marker appeared.
     step_uncertainties = {k: v for k, v in step_uncertainties.items() if k <= MAX_RENDERED_STEPS}
     ranked_steps = sorted(step_uncertainties.items(), key=lambda x: x[1], reverse=True)
     high_uncertainty_steps = {step_num: score for step_num, score in ranked_steps[:HIGH_MARKER_CAP] if score >= high_uncertainty_threshold}
 
-    # Fallback: no step cleared the high bar, but the most-uncertain step still scored
-    # above zero — worth a look, but honestly, not "HIGH". Tracked separately so the
-    # marker text never claims a threshold that was not actually met. Just the one step:
-    # this fires only for an otherwise-quiet trajectory, where widening the marker would
-    # dilute the little signal there is. Rank 2 may be a near-tie the metric can't really
-    # separate from rank 1 — accepted, in exchange for pointing somewhere specific.
-    elevated_uncertainty_steps: dict[int, float] = {}
-    if not high_uncertainty_steps:
-        elevated_uncertainty_steps = {step_num: score for step_num, score in ranked_steps[:1] if score > 0}
+    # Every non-zero step that didn't clear HIGH gets the generic ⚠️ UNCERTAINTY tier.
+    # Previously only the rank-1 step got an ELEVATED marker when no step cleared HIGH,
+    # which left genuinely-flappy secondary steps looking indistinguishable from
+    # fully-consistent ones to the generator — and the "worth a look but not alarming"
+    # phrasing in the prompt was reinforcing that. Any flap now carries a visual marker
+    # regardless of whether a HIGH step is also present.
+    nonzero_uncertainty_steps: dict[int, float] = {
+        step_num: score for step_num, score in step_uncertainties.items() if step_num not in high_uncertainty_steps and score > 0
+    }
 
     steps_text: list[str] = []
     step_num = 0
@@ -408,8 +441,8 @@ def format_trajectory_data(
         uncertainty_marker = ""
         if step_num in high_uncertainty_steps:
             uncertainty_marker = f" [⚠️ HIGH UNCERTAINTY: {high_uncertainty_steps[step_num]}]"
-        elif step_num in elevated_uncertainty_steps:
-            uncertainty_marker = f" [⚠️ ELEVATED UNCERTAINTY: {elevated_uncertainty_steps[step_num]}]"
+        elif step_num in nonzero_uncertainty_steps:
+            uncertainty_marker = f" [⚠️ UNCERTAINTY: {nonzero_uncertainty_steps[step_num]}]"
 
         steps_text.append(f"Step {step_num}{uncertainty_marker} - {step_type}:\n{this_step_text}")
 
@@ -459,6 +492,7 @@ def _generate_guideline_result(
     options: GuidelineRuntime,
     trajectory_renderer: Optional[Callable[..., str]] = None,
     context_messages: list[dict] | None = None,
+    rules: str | None = None,
 ) -> GuidelineGenerationResult:
     """Generate a single GuidelineGenerationResult for one segment (or the full trajectory).
 
@@ -507,7 +541,10 @@ def _generate_guideline_result(
         task_instruction=task_description,
         trajectory_summary=trajectory_summary,
         supporting_context=render_supporting_context(context_messages),
+        rules_section=render_rules(rules),
         constrained_decoding_supported=constrained_decoding_supported,
+        extra_analysis_sentence=options.extra_analysis_sentence,
+        extra_instructions=options.extra_instructions,
     )
 
     if debug_dir:
@@ -519,6 +556,9 @@ def _generate_guideline_result(
         [{"role": "user", "content": prompt}], purpose="consistency_guidelines", model=options.guidelines_model
     )
 
+    # enable_json_schema_validation=False, passed explicitly: LiteLLM would raise on a reply the
+    # parsing below can repair, and that parsing validates against the same model (#488). Left
+    # out, the argument falls back to LiteLLM's process-wide flag, which a host app may turn on.
     if constrained_decoding_supported:
         try:
             raw = (
@@ -540,7 +580,7 @@ def _generate_guideline_result(
                 model=options.guidelines_model,
                 messages=llm_messages,
                 custom_llm_provider=options.custom_llm_provider,
-                enable_json_schema_validation=constrained_decoding_supported,
+                enable_json_schema_validation=False,
             )
             .choices[0]
             .message.content
@@ -624,7 +664,7 @@ def generate_consistency_guidelines(
 
     # Fail loudly on a threshold outside the score range. Step uncertainty is normalised to
     # [0, 1], so a value like 15 (meaning 15%) would clear no step for any trajectory and
-    # silently downgrade every run to a single ELEVATED marker. 0 is excluded at the other
+    # silently downgrade every HIGH to a plain UNCERTAINTY marker. 0 is excluded at the other
     # end: it marks every fully-consistent step HIGH, which the gate's own > 0 semantics call
     # not uncertain at all. Bools are rejected explicitly because bool subclasses int and
     # would otherwise pass the range test.
@@ -641,7 +681,7 @@ def generate_consistency_guidelines(
     if "low_uncertainty_threshold" in config:
         logger.warning(
             f"Ignoring retired low_uncertainty_threshold in {config_path}: the accurate method now uses a single "
-            f"high_uncertainty_threshold, and any step below it with non-zero uncertainty is marked ELEVATED."
+            f"high_uncertainty_threshold, and any step below it with non-zero uncertainty is marked UNCERTAINTY."
         )
 
     messages = trajectory.get("messages", [])
@@ -806,6 +846,7 @@ def generate_consistency_guidelines(
                 options=options,
                 trajectory_renderer=trajectory_renderer,
                 context_messages=trajectory.get("context_messages"),
+                rules=trajectory.get("rules"),
             )
             results.append(result)
         if debug_dir:
@@ -826,6 +867,7 @@ def generate_consistency_guidelines(
         options=options,
         trajectory_renderer=trajectory_renderer,
         context_messages=trajectory.get("context_messages"),
+        rules=trajectory.get("rules"),
     )
     if debug_dir:
         _write_guidelines_debug(debug_dir, trace_id, [result], "_consistency")
@@ -843,6 +885,7 @@ def _generate_fast_guideline_result(
     *,
     options: GuidelineRuntime,
     supporting_context: str = "",
+    rules: str | None = None,
 ) -> GuidelineGenerationResult:
     """Generate a single GuidelineGenerationResult for one segment (or the full trajectory)
     using the fast consistency pipeline: the LLM judges each step's confidence itself, in the
@@ -851,9 +894,12 @@ def _generate_fast_guideline_result(
     prompt = _CONSISTENCY_GUIDELINES_FAST_TEMPLATE.render(
         task_instruction=task_description,
         supporting_context=supporting_context,
+        rules_section=render_rules(rules),
         num_steps=num_steps,
         trajectory_summary=trajectory_slice,
         constrained_decoding_supported=constrained_decoding_supported,
+        extra_analysis_sentence=options.extra_analysis_sentence,
+        extra_instructions=options.extra_instructions,
     )
 
     if debug_dir:
@@ -863,7 +909,11 @@ def _generate_fast_guideline_result(
         [{"role": "user", "content": prompt}], purpose="consistency_guidelines_fast", model=options.guidelines_model
     )
 
+    # enable_json_schema_validation=False, passed explicitly: LiteLLM would raise on a reply the
+    # parsing below can repair, and that parsing validates against the same model (#488). Left
+    # out, the argument falls back to LiteLLM's process-wide flag, which a host app may turn on.
     if constrained_decoding_supported:
+<<<<<<< HEAD
         try:
             raw = (
                 completion(
@@ -875,6 +925,15 @@ def _generate_fast_guideline_result(
                 )
                 .choices[0]
                 .message.content
+=======
+        raw = (
+            completion(
+                model=options.guidelines_model,
+                messages=llm_messages,
+                response_format=GuidelineGenerationResponse,
+                custom_llm_provider=options.custom_llm_provider,
+                enable_json_schema_validation=False,
+>>>>>>> origin/main
             )
         except JSONSchemaValidationError as e:
             raw = raw_response_from_schema_rejection(e, "fast consistency")
@@ -884,7 +943,7 @@ def _generate_fast_guideline_result(
                 model=options.guidelines_model,
                 messages=llm_messages,
                 custom_llm_provider=options.custom_llm_provider,
-                enable_json_schema_validation=constrained_decoding_supported,
+                enable_json_schema_validation=False,
             )
             .choices[0]
             .message.content
@@ -900,7 +959,12 @@ def _generate_fast_guideline_result(
     return GuidelineGenerationResult(guidelines=guidelines or [], task_description=task_description)
 
 
-def generate_consistency_guidelines_fast(trajectory: dict, *, options: GuidelineRuntime | None = None) -> list[GuidelineGenerationResult]:
+def generate_consistency_guidelines_fast(
+    trajectory: dict,
+    *,
+    trajectory_renderer: Optional[Callable[..., str]] = None,
+    options: GuidelineRuntime | None = None,
+) -> list[GuidelineGenerationResult]:
     """Generate consistency-focused guidelines without resampling.
 
     Instead of resampling each decision step and computing an uncertainty score externally
@@ -926,6 +990,14 @@ def generate_consistency_guidelines_fast(trajectory: dict, *, options: Guideline
             to name debug artifacts when EVOLVE_DEBUG_DIR is set. `model` and `tools` are
             accepted for call-site parity with `generate_consistency_guidelines` but are not
             used — this pipeline never resamples.
+        trajectory_renderer: optional callable replacing this pipeline's own trajectory
+            rendering. Signature matches the accurate path's seam: `renderer(messages,
+            consistency_data, *, step_range, config)`. On this path the fast pipeline passes
+            `consistency_data={}`, `step_range=None`, `config={}` (empty dict rather than
+            None, so a renderer written for the accurate seam that reads `config` does not
+            crash), untrimmed `messages`, and skips segmentation — rendering the full
+            trajectory once. `trajectory["rules"]` is still forwarded to the Rules and
+            Constraints prompt section, as on the stock fast paths.
     """
     options = options or GuidelineRuntime.from_settings()
     messages = trajectory.get("messages", [])
@@ -961,6 +1033,33 @@ def generate_consistency_guidelines_fast(trajectory: dict, *, options: Guideline
     # step. Same count as generate_guidelines' gate.
     n_steps = trajectory_data["num_steps"]
 
+    # A caller-supplied renderer takes precedence over this pipeline's own trajectory
+    # formatting -- same seam the accurate path exposes, so a caller that surfaces
+    # system-prompt operational rules at the top of its render can rely on extra prompt
+    # text that references them (via options.extra_* fields). Segmentation would require
+    # per-segment rendering support (step_range to the renderer), which is a separate
+    # change; for now, a supplied renderer renders the full trajectory once.
+    if trajectory_renderer is not None:
+        # A renderer written for the accurate seam that reads `config` (which the accurate
+        # path normalises via `config = config or {}`) would crash here on `config.get(...)`
+        # if we passed None. Pass an empty dict for the same reason, and document the
+        # fast-path contract in this function's docstring.
+        rendered = trajectory_renderer(messages, {}, step_range=None, config={}) or ""
+        result = _generate_fast_guideline_result(
+            task_description=task_instruction,
+            trajectory_slice=rendered,
+            num_steps=n_steps,
+            constrained_decoding_supported=constrained_decoding_supported,
+            debug_dir=debug_dir,
+            trace_id=trace_id,
+            options=options,
+            supporting_context=render_supporting_context(trajectory.get("context_messages")),
+            rules=trajectory.get("rules"),
+        )
+        if debug_dir:
+            _write_guidelines_debug(debug_dir, trace_id, [result], "_consistency-fast")
+        return [result]
+
     subtasks = []
     # No _can_segment_trajectory guard here: that checks alignment with
     # transform_trajectory_to_IR's numbering, which is the accurate path's concern. This
@@ -990,6 +1089,7 @@ def generate_consistency_guidelines_fast(trajectory: dict, *, options: Guideline
                 debug_suffix=f"_seg{i}",
                 options=options,
                 supporting_context=render_supporting_context(trajectory.get("context_messages")),
+                rules=trajectory.get("rules"),
             )
             for i, (subtask, slice_steps, real_steps) in enumerate(valid_slices, 1)
         ]
@@ -1008,6 +1108,7 @@ def generate_consistency_guidelines_fast(trajectory: dict, *, options: Guideline
         trace_id=trace_id,
         options=options,
         supporting_context=render_supporting_context(trajectory.get("context_messages")),
+        rules=trajectory.get("rules"),
     )
     if debug_dir:
         _write_guidelines_debug(debug_dir, trace_id, [result], "_consistency-fast")

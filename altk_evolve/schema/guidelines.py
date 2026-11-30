@@ -1,9 +1,15 @@
+import json
 import logging
 import re
 from dataclasses import dataclass
+<<<<<<< HEAD
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 from typing import Literal
+=======
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from typing import Any, Literal, Self, get_origin
+>>>>>>> origin/main
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +115,123 @@ class Guideline(BaseModel):
         return resolved
 
 
-class GuidelineGenerationResponse(BaseModel):
+class _ModelFacingSchema(BaseModel):
+    """A response model sent to an LLM: its JSON schema carries no numeric bounds, and it can
+    repair a reply whose list arrived as a string of JSON (see ``decode_string_fields``).
+
+    Structured output sends ``model_json_schema()`` to the provider (litellm forwards it
+    unchanged), and some providers refuse numeric-range keywords outright: Claude's
+    structured outputs reject the whole request with "For 'integer' type, property 'minimum'
+    is not supported" (seen through Bedrock). The bounds here (``support``, segment steps)
+    are integrity checks, not instructions the model needs, so the schema sent to the model
+    omits them and ``model_validate`` still enforces every one locally. Anthropic's SDK
+    helpers make the same transformation. See #476.
+
+    Only ``Model.model_json_schema()`` is overridden. That is what ``response_format=Model``
+    sends, because litellm's ``type_to_response_format_param`` calls it. These still emit the
+    bounds: ``TypeAdapter(Model).json_schema()``,
+    ``pydantic.json_schema.model_json_schema(Model)``, a response model nested in a plain
+    ``BaseModel``, and ``Guideline`` or ``SubtaskSegment`` sent on their own. Nothing enforces
+    the convention, so a model sent to an LLM as a response schema must inherit from this class
+    and be passed as the class itself.
+    """
+
+    @classmethod
+    def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        schema: dict[str, Any] = _drop_numeric_bounds(super().model_json_schema(*args, **kwargs))
+        return schema
+
+    @classmethod
+    def decode_string_fields(cls, payload: Any) -> tuple[Any, list[str]]:
+        """``payload`` with each list field that arrived as a string of JSON decoded, and the
+        names of the fields decoded. With none to decode, ``payload`` comes back unchanged with
+        no names.
+
+        Asked for structured output, some models return the whole answer JSON-encoded once
+        more, as a string under its own key: ``{"guidelines": "{\\"guidelines\\": [...]}"}``.
+        claude-sonnet-5 through a LiteLLM proxy does it for all three response models. The
+        string may hold the object, whose field is then taken, or the list itself. One level is
+        decoded. Validation decides whether the result is right, so a string that isn't JSON,
+        or holds something else, still fails. See #488.
+        """
+        if not isinstance(payload, dict):
+            return payload, []
+        decoded = dict(payload)
+        names = []
+        for name, field in cls.model_fields.items():
+            value = payload.get(name)
+            if get_origin(field.annotation) is not list or not isinstance(value, str):
+                continue
+            try:
+                inner = json.loads(value)
+            except json.JSONDecodeError:
+                continue
+            decoded[name] = inner[name] if isinstance(inner, dict) and name in inner else inner
+            names.append(name)
+        return (decoded, names) if names else (payload, [])
+
+    @classmethod
+    def model_validate_reply(cls, payload: Any, context: str) -> Self:
+        """Validate an LLM's reply, repairing a list field it sent as a string of JSON.
+
+        A repair is logged at INFO, so a model that keeps needing it stays visible. A reply that
+        doesn't validate either way raises the error for the reply as the model sent it.
+
+        Decoded text is held to the same rule as a reply sent once: it is used if it parses as it
+        is, control escapes and all, a real newline in a segment's description included. These
+        callers have no backslash repair, so text that doesn't parse as it is isn't decoded.
+        ``parse_guideline_response`` repairs decoded text too, and checks what it repaired.
+        """
+        try:
+            return cls.model_validate(payload)
+        except ValidationError as error:
+            decoded, names = cls.decode_string_fields(payload)
+            if not names:
+                raise
+            fields = ", ".join(f'"{n}"' for n in names)
+            try:
+                result = cls.model_validate(decoded)
+            except ValidationError:
+                raise error from None
+        logger.info("Recovered %s response after repair: decoded %s from a JSON string.", context, fields)
+        return result
+
+
+_NUMERIC_BOUNDS = frozenset({"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"})
+
+# Where a JSON Schema node holds sub-schemas. Keywords are dropped only from schema nodes, so a
+# name in a map (a field called "minimum"), and data (default, examples, const, enum), stay as
+# they are.
+_SCHEMA_MAPS = frozenset({"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"})
+_SCHEMA_LISTS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
+_SUBSCHEMAS = frozenset(
+    {"items", "additionalItems", "additionalProperties", "not", "if", "then", "else", "contains", "propertyNames"}
+    | {"unevaluatedItems", "unevaluatedProperties"}
+)
+
+
+def _drop_numeric_bounds(schema: Any) -> Any:
+    """``schema`` without numeric-bound keywords on any schema node. Anything else, such as a
+    boolean schema, is returned as is."""
+    if not isinstance(schema, dict):
+        return schema
+    out: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in _NUMERIC_BOUNDS:
+            continue
+        if key in _SCHEMA_MAPS and isinstance(value, dict):
+            out[key] = {name: _drop_numeric_bounds(sub) for name, sub in value.items()}
+        elif key in _SCHEMA_LISTS and isinstance(value, list):
+            out[key] = [_drop_numeric_bounds(sub) for sub in value]
+        elif key in _SUBSCHEMAS:
+            # items is a list of schemas in draft 4 to 2019-09 tuple form.
+            out[key] = [_drop_numeric_bounds(sub) for sub in value] if isinstance(value, list) else _drop_numeric_bounds(value)
+        else:
+            out[key] = value
+    return out
+
+
+class GuidelineGenerationResponse(_ModelFacingSchema):
     guidelines: list[Guideline]
 
 
@@ -171,7 +293,7 @@ class ConsolidatedGuideline(Guideline):
     )
 
 
-class ConsolidatedGuidelineResponse(BaseModel):
+class ConsolidatedGuidelineResponse(_ModelFacingSchema):
     guidelines: list[ConsolidatedGuideline]
 
 
@@ -202,7 +324,7 @@ class SubtaskSegment(BaseModel):
         return self
 
 
-class SegmentationResponse(BaseModel):
+class SegmentationResponse(_ModelFacingSchema):
     subtasks: list[SubtaskSegment] = Field(description="Contiguous, non-overlapping logical subtasks of the trajectory")
 
 

@@ -21,7 +21,28 @@ class GuidelineRuntime(BaseModel):
     trajectory_include_tool_results: bool = False
     trajectory_include_user_messages: bool = False
     guidelines_require_evidence: bool = False
+    # Prompt name, shipped or from EVOLVE_GUIDELINES_PROMPTS_DIR; see config/guideline_prompts.py.
+    # Not checked here: only the standard generator uses it, and checks it when it renders, so a
+    # runtime for the consistency pipelines (or one built from the environment) never fails on
+    # it. A processing profile checks it when published (GuidelineConfig).
+    guidelines_prompt: str = "default"
     analysis_config: dict[str, Any] | None = None
+    # Caller-supplied extensions to the consistency-pipeline generator prompts (both
+    # accurate and fast). Both default to no-op, so leaving them unset keeps the stock
+    # prompt behavior unchanged. Callers set them when their trajectory_renderer
+    # surfaces data (e.g. the agent's operational rules at the top of the rendered
+    # trajectory) that justifies tightening the generator's instructions or giving its
+    # analysis step something extra to check against. The Jinja template splices them
+    # into fixed insertion points; the caller is responsible for ensuring the rendered
+    # trajectory actually contains whatever the sentences reference. The standard
+    # (non-consistency) prompt ignores both fields.
+    #
+    # `extra_instructions` is a tuple rather than a list because this model is frozen:
+    # a list on a frozen model is unhashable AND still mutable via `.append`, which
+    # breaks the invariant frozen is meant to guarantee. Callers that pass a list are
+    # coerced automatically by Pydantic.
+    extra_analysis_sentence: str | None = None
+    extra_instructions: tuple[str, ...] = Field(default_factory=tuple)
 
     @model_validator(mode="after")
     def _check_trajectory_window(self):
@@ -47,7 +68,11 @@ class GuidelineRuntime(BaseModel):
             trajectory_max_steps=evolve_config.trajectory_max_steps,
             trajectory_max_step_chars=evolve_config.trajectory_max_step_chars,
             trajectory_tail_steps=evolve_config.trajectory_tail_steps,
+<<<<<<< HEAD
             trajectory_include_tool_results=evolve_config.trajectory_include_tool_results,
             trajectory_include_user_messages=evolve_config.trajectory_include_user_messages,
             guidelines_require_evidence=evolve_config.guidelines_require_evidence,
+=======
+            guidelines_prompt=evolve_config.guidelines_prompt,
+>>>>>>> origin/main
         )
