@@ -189,3 +189,55 @@ def test_a_fresh_observation_repairs_a_stored_future_time():
     incoming = Entity(type="fact", content="x", metadata={"user_id": "alice", "agent_id": "a", "thread_id": "one"})
     (source,) = attach_sources({}, old, [incoming], associated_at=OBSERVED)["sources"]
     assert (source["status"], source["associated_at"]) == ("supporting", OBSERVED.isoformat())
+
+
+def _guideline(identifier, task, **metadata):
+    return RecordedEntity(
+        id=identifier,
+        type="guideline",
+        content=f"lesson from {task}",
+        created_at=OBSERVED,
+        metadata={"task_description": task, "source_task_id": f"trace-{task}", **metadata},
+    )
+
+
+@pytest.mark.parametrize("event", ["UPDATE", "NONE"])
+def test_absorbing_a_guideline_keeps_every_source_task_retrievable(event):
+    """task_description is overwritten by the contributor; source_tasks must keep both tasks."""
+    stored = {"g": _guideline("g", "task A")}
+    incoming = [_guideline("Unprocessed_Entity_0", "task B")]
+    decision = EntityUpdate(id="g", type="guideline", content="merged lesson", event=event, incoming_ids=["Unprocessed_Entity_0"])
+
+    [change] = reconcile_decisions(incoming, stored, [decision], "guideline", OBSERVED)
+
+    assert change.metadata["source_tasks"] == ["task A", "task B"]
+
+
+def test_source_tasks_accumulate_across_successive_merges():
+    stored = {"g": _guideline("g", "task C", source_tasks=["task A", "task B"])}
+    incoming = [_guideline("Unprocessed_Entity_0", "task D"), _guideline("Unprocessed_Entity_1", "task A")]
+    decision = EntityUpdate(
+        id="g", type="guideline", content="merged", event="UPDATE", incoming_ids=["Unprocessed_Entity_0", "Unprocessed_Entity_1"]
+    )
+
+    [change] = reconcile_decisions(incoming, stored, [decision], "guideline", OBSERVED)
+
+    assert change.metadata["source_tasks"] == ["task A", "task B", "task C", "task D"]
+
+
+def test_a_single_task_and_non_guidelines_get_no_source_tasks():
+    same_task = reconcile_decisions(
+        [_guideline("Unprocessed_Entity_0", "task A")],
+        {"g": _guideline("g", "task A")},
+        [EntityUpdate(id="g", type="guideline", content="merged", event="UPDATE", incoming_ids=["Unprocessed_Entity_0"])],
+        "guideline",
+        OBSERVED,
+    )
+    fact = RecordedEntity(id="f", type="fact", content="x", created_at=OBSERVED, metadata={"task_description": "task A"})
+    incoming_fact = RecordedEntity(id="i", type="fact", content="y", created_at=OBSERVED, metadata={"task_description": "task B"})
+    facts = reconcile_decisions(
+        [incoming_fact], {"f": fact}, [EntityUpdate(id="f", type="fact", content="z", event="UPDATE", incoming_ids=["i"])], "fact", OBSERVED
+    )
+
+    assert "source_tasks" not in same_task[0].metadata
+    assert "source_tasks" not in facts[0].metadata

@@ -117,6 +117,9 @@ class Trajectory(BaseModel):
     context_messages: list[dict[str, Any]] = Field(default_factory=list)
     batch: TrajectoryBatch | None = None
     tools: list[dict[str, Any]] | None = None
+    # The request this trajectory is judged on, when it is not the first user message (a later
+    # turn of a multi-turn session). It is the retrieval and clustering key of every guideline.
+    task_description: str | None = None
     trace_id: str | None = None
     model: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)

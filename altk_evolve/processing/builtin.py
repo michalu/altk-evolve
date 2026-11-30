@@ -30,6 +30,11 @@ class GuidelineConfig(GuidelineRuntime):
     trajectory_max_steps: int = Field(default_factory=lambda: GuidelineRuntime.from_settings().trajectory_max_steps, ge=1)
     trajectory_max_step_chars: int = Field(default_factory=lambda: GuidelineRuntime.from_settings().trajectory_max_step_chars, ge=1)
     trajectory_tail_steps: int = Field(default_factory=lambda: GuidelineRuntime.from_settings().trajectory_tail_steps, ge=0)
+    trajectory_include_tool_results: bool = Field(default_factory=lambda: GuidelineRuntime.from_settings().trajectory_include_tool_results)
+    trajectory_include_user_messages: bool = Field(
+        default_factory=lambda: GuidelineRuntime.from_settings().trajectory_include_user_messages
+    )
+    guidelines_require_evidence: bool = Field(default_factory=lambda: GuidelineRuntime.from_settings().guidelines_require_evidence)
 
     # Keys added since GuidelineProcessor version "1" was first published, mapped to the
     # behaviour of a revision stored without them, so ProcessingManager.resolve() can still
@@ -39,6 +44,9 @@ class GuidelineConfig(GuidelineRuntime):
         "trajectory_max_steps": 50,
         "trajectory_max_step_chars": 2000,
         "trajectory_tail_steps": 0,
+        "trajectory_include_tool_results": False,
+        "trajectory_include_user_messages": False,
+        "guidelines_require_evidence": False,
     }
 
     @model_validator(mode="after")
@@ -125,6 +133,12 @@ class GuidelineProcessor:
                         context_messages=trajectory.context_messages,
                         options=options,
                         outcome=trajectory.outcome,
+                        # Passed only when set, so the call is unchanged for trajectories without them.
+                        **{
+                            key: value
+                            for key, value in (("tools", trajectory.tools), ("task_description", trajectory.task_description))
+                            if value
+                        },
                     ),
                 )
             )

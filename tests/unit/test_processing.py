@@ -1826,3 +1826,45 @@ def test_profile_reconciliation_tracks_sources_within_user_scope(client, monkeyp
     assert {s["conversation_id"] for s in stored["bob"].metadata["sources"]} == {"two"}
     assert stored["alice"].metadata["memory_revision"] == 1
     assert stored["alice"].metadata["processing"]["processor_id"] == "first"
+
+
+def test_call_log_records_input_prompt_and_output_per_run(tmp_path, monkeypatch):
+    from altk_evolve.hooks.manager import dispatch_llm_pre_call
+
+    class Prompting(EchoProcessor):
+        def process(self, trajectory, *, context):
+            from altk_evolve.utils import call_log
+
+            dispatch_llm_pre_call([{"role": "user", "content": "PROMPT-BODY"}], purpose="guideline_generation", model="m")
+            call_log.log_response('{"guidelines": [RAW-REPLY-1')
+            call_log.log_response("RAW-REPLY-2")
+            return super().process(trajectory, context=context)
+
+    monkeypatch.setenv("EVOLVE_HOOKS_CONFIG", "")
+    log_dir = tmp_path / "calls"
+    monkeypatch.setenv("EVOLVE_CALL_LOG_DIR", str(log_dir))
+    manager = make_manager(processor_type=Prompting)
+    manager.put("review", definition(), expected_revision=0)
+    for trace in ("t-1", "t-2"):
+        manager.process({"messages": [{"role": "user", "content": "hello"}], "trace_id": trace}, plan=manager.resolve("review"))
+
+    runs = sorted(p for p in log_dir.iterdir() if p.is_dir())
+    assert len(runs) == 2
+    first = runs[0]
+    assert json.loads((first / "00_input_trajectory.json").read_text())["messages"][0]["content"] == "hello"
+    assert "PROMPT-BODY" in (first / "01_prompt_guideline_generation.txt").read_text()
+    # the raw reply is kept verbatim, and a retry is appended rather than overwriting the first attempt
+    response = (first / "01_response_guideline_generation.txt").read_text()
+    assert response.startswith('{"guidelines": [RAW-REPLY-1') and "RAW-REPLY-2" in response and "next attempt" in response
+    generated = json.loads((first / "99_generated.json").read_text())
+    assert generated["entity_count"] == 1 and generated["entities"][0]["content"] == "old"
+    assert "processing" not in generated["entities"][0]["metadata"]
+
+
+def test_call_log_is_off_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("EVOLVE_CALL_LOG_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    manager = make_manager()
+    manager.put("review", definition(), expected_revision=0)
+    manager.process({"messages": []}, plan=manager.resolve("review"))
+    assert list(tmp_path.iterdir()) == []

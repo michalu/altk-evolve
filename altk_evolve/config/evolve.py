@@ -23,6 +23,18 @@ class EvolveConfig(BaseSettings):
     trajectory_max_steps: int = Field(default=50, ge=1)
     trajectory_max_step_chars: int = Field(default=2000, ge=1)
     trajectory_tail_steps: int = Field(default=0, ge=0)
+    # Render tool results (``role: "tool"`` messages) as "Observation" steps placed right after
+    # the call they answer. Off by default: the historical renderer drops tool messages, and
+    # turning this on changes every prompt and spends step budget on observations.
+    trajectory_include_tool_results: bool = False
+    # Render user messages after the task (follow-ups in a multi-turn session) as "User" steps.
+    # Off by default: the historical renderer drops every user message but the first.
+    trajectory_include_user_messages: bool = False
+    # Standard generator only: ask each guideline for evidence_steps (the steps it relies on)
+    # and a scope (durable / environment / hypothesis), and keep only durable guidelines that
+    # cite a step shown to the model. Off by default because it changes the prompt and drops
+    # guidelines a model returns without citations.
+    guidelines_require_evidence: bool = False
     retention_scheduler_enabled: bool = True
     retention_poll_seconds: float = Field(default=10, gt=0)
     retention_max_workers: int = Field(default=1, ge=1)
@@ -59,8 +71,32 @@ class EvolveConfig(BaseSettings):
     # (see validator below) so it can never drop a guideline that qualifies for the core.
     min_support: int = Field(default=1, ge=1)
     retrieval_similarity_key: Literal["source_task", "guideline_text"] = "source_task"
+    # Minimum cosine similarity (task_query vs. the similarity key) a retrieved guideline must reach.
+    # Candidates below it are dropped, so a task with no relevant guidelines gets none.
+    # EVOLVE_RETRIEVAL_THRESHOLD; 0.0 disables the filter (default, previous behaviour).
+    retrieval_threshold: float = Field(default=0.0, ge=0.0, le=1.0)
     retrieval_near_core_thresh: float = Field(default=0.75, ge=0.0, le=1.0)
     retrieval_dedup_thresh: float = Field(default=0.90, ge=0.0, le=1.0)
+    # Performer gate (EVOLVE_RETRIEVAL_PERFORMER_GATE). Guidelines carry performed_by ("user": only when
+    # the user runs the checks themselves, "agent", "any"). Topic similarity cannot tell "how do I check X"
+    # from "check X", so "give the user the query and wait" lessons reach tasks where the agent must check
+    # itself. With the gate on, the conversation is "user" when any of retrieval_user_runs_patterns matches
+    # it, otherwise "agent", and guidelines labelled for the other performer are not selected. No LLM call.
+    # Unlabelled guidelines and "any" always pass. Off by default.
+    retrieval_performer_gate: bool = False
+    # With the gate on and a "user" conversation, guidelines labelled performed_by=user are retrieved
+    # at this threshold instead of retrieval_threshold (EVOLVE_RETRIEVAL_USER_LABEL_THRESHOLD). They
+    # describe how to work when the user runs the checks, which holds across topics, so their source
+    # task is a weak topic match. None = no special threshold.
+    retrieval_user_label_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    retrieval_user_runs_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"\bhow (do|can|should|would|could) (i|we)\b",
+            r"\bwhat (should|do|can|would) (i|we) (run|execute|type|use)\b",
+            r"\b(i|we)('ll| will| am going to| are going to) (run|execute)\b",
+            r"\bgive me the (query|queries|command|commands|statement|statements|sql) (to|so i can|so we can) run\b",
+        ]
+    )
     evidence_filter: Literal["all", "success", "failure"] = "all"
 
     @model_validator(mode="after")

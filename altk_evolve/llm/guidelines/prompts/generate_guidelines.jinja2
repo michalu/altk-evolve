@@ -11,30 +11,41 @@ Extract actionable, relevant guidelines from this trajectory that would help an 
 {% endif %}{% else %}**Task Status:** There is no evaluation of the task's trajectory or output against any ground truth. There is also no user feedback to the AI agent. But the trajectory may contain the agent's self-evaluation of whether the task succeeded or failed.
 {% endif %}**Steps Taken:** {{num_steps}}
 
-{% if supporting_context %}
+{% if tools_catalog %}# Available Tools
+These are all the tools the agent could call, including ones it did not use. A guideline may tell the agent to use a tool for a kind of request only if the tool is in this list.
+{{tools_catalog}}
+
+{% endif %}{% if supporting_context %}
 # Supporting Conversation History
 Use this history to interpret the new steps below, not as additional steps to learn from.
 {{supporting_context}}
 {% endif %}
 
 # Agent Trajectory
-{{trajectory_summary}}
+{% if show_observations %}Each step is labelled. "Action" is a tool call the agent made; "Observation" is what a tool returned, which is the evidence; "Reasoning" is the agent's own text, which is its interpretation and may be wrong.{% if show_user_messages %} "User" is a later message from the user in the same session.{% endif %}
+{% endif %}{{trajectory_summary}}
 
 **IMPORTANT TO REMEMBER:**
 {% if outcome %}{% if outcome.success %}1. The task succeeded. Return at most {{max_guidelines}} guidelines, and only for non-obvious patterns the agent had to work out: a discovery, a recovery, or a step it would easily have missed.
-2. If the agent succeeded without struggle, return an empty list.
-{% else %}1. The task failed. Return 1 to {{max_guidelines}} corrective guidelines that would have prevented this failure{% if failed_checks or detail %}, grounded in the failed checks and evaluation detail above{% endif %}.{% if segmented %}{# Added in #351 review, not yet evaluated: compare guideline yield and quality on segmented failed runs with and without this clause. #} If this part of the trajectory did not contribute to the failure, return an empty list.{% endif %}
-2. Identify the step where the agent went wrong, and state what it should have done instead.
+2. If the agent succeeded without struggle, return an empty list. If the evaluation detail lists shortcomings, turn one into a guideline only when it names missing data, a wrong or skipped tool, or a missing verification, and the trajectory shows the step where that happened.
+{% else %}1. The task failed. Return at most {{max_guidelines}} corrective guidelines that would have prevented this failure{% if failed_checks or detail %}, grounded in the failed checks and evaluation detail above{% endif %}.{% if segmented %}{# Added in #351 review, not yet evaluated: compare guideline yield and quality on segmented failed runs with and without this clause. #} If this part of the trajectory did not contribute to the failure, return an empty list.{% endif %}
+2. Identify the step where the agent went wrong, and state what it should have done instead. If the failure is only about how the answer was presented, or no step of the trajectory would have prevented it, return an empty list.
 {% endif %}3. An empty list is better than generic advice. Never return platitudes like "be careful" or "double-check your work".
-4. Write each guideline as an imperative instruction about a specific behavior.
-5. Make guidelines generalize to similar tasks: leave out task IDs, people's names, record IDs, amounts, and other values specific to this task.
-6. Each guideline should have:
+4. Write each guideline as an imperative instruction about a specific behavior, in at most about 400 characters. One lesson per guideline: do not list every possible cause or follow-up step.
+5. Make guidelines generalize to similar tasks: leave out task IDs, people's names, record IDs, amounts, and other values specific to this task. Keep the domain facts the lesson depends on: the names of the tools, fields, views or settings to read, and the state to expect (for example "check the status field; it should read ACTIVE"). Those are not task-specific values, and a guideline without them is too vague to act on.
+6. Do not write guidelines about the layout of the final answer (sections, tables, field order, templates, placeholders) or that tell the agent to fill in values it did not obtain from a tool. The evaluation reflects one grader's rubric that a real user will not give; learn from it only what the agent should have done differently while working.
+7. Never return a guideline that tells the agent to do what the evaluation criticises. When a tool result in the trajectory seems to justify that behavior (for example, the tools show a state that differs from what the user reported, and the evaluation faults the agent for disputing the user), write the guideline for the behavior the evaluation expected, and at most tell the agent to mention the conflicting tool result alongside it.
+7a. Every guideline must say what the agent should do or say, not only what to avoid. A guideline made only of prohibitions ("don't dispute", "don't repeat") leaves the agent without the expected step. When the evaluation expected a specific closing statement or step (for example, confirming the final state to the user), name it in the guideline.
+8. Each guideline should have:
    - A clear, concise description (content)
    - The purpose/benefit of following it
    - The category: "strategy", "recovery", or "optimization"
    - Specific steps to implement the guideline
    - A trigger condition (when to apply this guideline)
-{% else %}1. Only generate guidelines if they are truly relevant and actionable
+{% if require_evidence %}   - evidence_steps: the numbers of the steps (the N in "Step N") that show what the guideline relies on, such as the observation that revealed a tool's limit or the action that recovered from an error. A guideline that no step supports must not be returned.
+   - scope: "durable" if it will hold whenever the trigger occurs; "environment" if it comes from a transient condition of this run (an authentication error, a timeout, an outage, a missing permission); "hypothesis" if it rests on a cause the agent inferred or marked as unconfirmed. Only durable guidelines are kept.
+   - performed_by: "user" only if the guideline is about leaving to the user a check or read the agent could run with its own tools: it tells the agent not to run that check itself, to hand the user that query, or to wait for the user's pasted result of it. It then applies only when the user said they will run the checks themselves (they ask how to do it). "agent" if it applies only when the agent runs the checks with its own tools. "any" otherwise, including guidelines about steps only the user can run (changes or commands the agent has no tool for) and about replying to what the user reports after running them.
+{% endif %}{% else %}1. Only generate guidelines if they are truly relevant and actionable
 2. Guidelines should be specific to patterns observed in this trajectory
 3. Consider positive patterns (what worked) and negative patterns (what to avoid); include only those supported by evidence, not a required number of either.
 4. Each guideline should have:
@@ -43,7 +54,10 @@ Use this history to interpret the new steps below, not as additional steps to le
    - The category: "strategy", "recovery", or "optimization"
    - Specific steps to implement the guideline
    - A trigger condition (when to apply this guideline)
-
+{% if require_evidence %}   - evidence_steps: the numbers of the steps (the N in "Step N") that show what the guideline relies on, such as the observation that revealed a tool's limit or the action that recovered from an error. A guideline that no step supports must not be returned.
+   - scope: "durable" if it will hold whenever the trigger occurs; "environment" if it comes from a transient condition of this run (an authentication error, a timeout, an outage, a missing permission); "hypothesis" if it rests on a cause the agent inferred or marked as unconfirmed. Only durable guidelines are kept.
+   - performed_by: "user" only if the guideline is about leaving to the user a check or read the agent could run with its own tools: it tells the agent not to run that check itself, to hand the user that query, or to wait for the user's pasted result of it. It then applies only when the user said they will run the checks themselves (they ask how to do it). "agent" if it applies only when the agent runs the checks with its own tools. "any" otherwise, including guidelines about steps only the user can run (changes or commands the agent has no tool for) and about replying to what the user reports after running them.
+{% endif %}
 5. If the task seems to have succeeded, focus on the successful strategies used
 6. If the task seems to have failed, focus on what went wrong and how to prevent/recover from it
 7. Do not generate generic guidelines - be specific to this task execution
@@ -65,6 +79,16 @@ Exclude:
 
 A routine exchange or a confident answer does not by itself contain a reusable lesson. Uncertainty alone does not establish one either. If nothing meets this threshold, return {"guidelines": []}. An empty list is a valid and preferred result over low-value guidelines, including when a structured response schema is supplied.
 
+
+# Conditional guidelines
+The agent will see only the guideline text, without the task, the trajectory, or this trigger field. Write the "content" of every guideline so that it is self-contained: if the guideline applies only in a particular situation, state that condition at the start of the content. The condition must be something the agent can recognize from the user's message or the tool results. Do not turn a behavior the user asked for in this task into a general rule.
+Example: not "Present the query and wait for approval." but "If the user asks to review or approve the query before it is executed, present the query and wait for approval before running it."
+When the right behavior depends on what the user wants, name the signal that tells the cases apart and state the opposite case too, so the guideline is not applied to a request that looks similar but asks for the reverse.
+Example: not "Give the user the check to run; don't run it yourself." but "If the user asks how to check something (they will run it themselves), give them the check and wait for their result. If they ask you to check it, or do not say who runs it, run it yourself."
+When the user does not say who runs the checks (for example "guide me through the change" or "help me change X"), the agent runs them with its own tools. Never write a guideline that tells the agent not to run a check, or to hand the user a query instead, unless its condition requires the user to have said they will run it themselves.
+
+
+
 {% if not constrained_decoding_supported %}
 **Output Format (JSON):**
 ```json
@@ -75,13 +99,18 @@ A routine exchange or a confident answer does not by itself contain a reusable l
             "rationale": "Why this guideline helps",
             "category": "strategy|recovery|optimization",
             "trigger": "When to apply this guideline",
-            "implementation_steps": ["step 1", "step 2"]
+            "implementation_steps": ["step 1", "step 2"]{% if require_evidence %},
+            "evidence_steps": [3, 4],
+            "scope": "durable",
+            "performed_by": "any"{% endif %}
         }
     ]
 }
 ```
 
 Generate guidelines now. Return ONLY the JSON, no other text.
+{% elif require_evidence %}
+Every guideline object must include "evidence_steps" (a list of step numbers, for example [3, 4]) and "scope" ("durable", "environment" or "hypothesis"). A guideline without them is discarded. Also include "performed_by" ("user", "agent" or "any").
 {% endif %}
 
 

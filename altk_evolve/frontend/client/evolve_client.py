@@ -715,9 +715,24 @@ class EvolveClient:
         similarity_key = getattr(self.config, "retrieval_similarity_key", "source_task")
         near_core_thresh = getattr(self.config, "retrieval_near_core_thresh", 0.75)
         dedup_thresh = getattr(self.config, "retrieval_dedup_thresh", 0.90)
+        threshold = getattr(self.config, "retrieval_threshold", 0.0)
 
         entities = self.get_all_entities(namespace_id, filters={"type": "guideline"}, limit=limit)
         entities = _filter_by_evidence(entities, str(evidence_filter))
+        threshold_for = None
+        if getattr(self.config, "retrieval_performer_gate", False):
+            from altk_evolve.llm.guidelines.retrieval import conversation_performer, performer_matches
+
+            performer = conversation_performer(task_query, list(getattr(self.config, "retrieval_user_runs_patterns", [])))
+            entities = [e for e in entities if performer_matches(e, performer)]
+            user_threshold = getattr(self.config, "retrieval_user_label_threshold", None)
+            if performer == "user" and user_threshold is not None:
+                # Guidelines labelled "user" describe how to work when the user runs the checks
+                # themselves; they apply across topics, so their source task is a weak match.
+                # When the conversation is in that mode, they get their own (lower) threshold.
+                threshold_for = lambda e: (  # noqa: E731
+                    float(user_threshold) if (e.metadata or {}).get("performed_by") == "user" else float(threshold)
+                )
         if not entities:
             return GuidelineSelection(core=[], retrieved=[])
 
@@ -730,6 +745,8 @@ class EvolveClient:
             similarity_key=cast("SimilarityKey", similarity_key),
             near_core_thresh=float(near_core_thresh),
             dedup_thresh=float(dedup_thresh),
+            threshold=float(threshold),
+            threshold_for=threshold_for,
         )
 
     # Convenience methods for common patterns

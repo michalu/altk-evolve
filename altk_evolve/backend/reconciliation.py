@@ -32,6 +32,20 @@ def new_memory_metadata(
     return result
 
 
+def _source_tasks(entity: Entity) -> list[str]:
+    """An entity's ``source_tasks`` then its ``task_description``, as retrieval reads them.
+
+    Mirrors ``clustering.stored_tasks``; kept here so these pure rules do not import the
+    clustering module and its model clients.
+    """
+    metadata = entity.metadata or {}
+    raw = metadata.get("source_tasks")
+    tasks = [str(task) for task in raw if task] if isinstance(raw, (list, tuple)) else []
+    if description := metadata.get("task_description"):
+        tasks.append(str(description))
+    return list(dict.fromkeys(tasks))
+
+
 def existing_memory_metadata(
     decision: EntityUpdate, old: RecordedEntity, contributors: list[Entity], unmatched_sources: bool, observed_at: datetime
 ) -> dict:
@@ -45,6 +59,12 @@ def existing_memory_metadata(
         metadata.pop(key, None)
         if key in old.metadata:
             metadata[key] = old.metadata[key]
+    if old.type == "guideline":
+        # task_description is one value and a contributor's overwrites the stored one, so
+        # without this a merged guideline is retrievable only for the last task it absorbed.
+        tasks = list(dict.fromkeys([*_source_tasks(old), *(task for entity in contributors for task in _source_tasks(entity))]))
+        if len(tasks) > 1:
+            metadata["source_tasks"] = tasks
     metadata = attach_sources(metadata, old, contributors, supersedes=decision.supersedes and bool(contributors), associated_at=observed_at)
     if metadata.get("sources"):
         metadata["memory_revision"] = int(old.metadata.get("memory_revision", 1)) + (decision.event == "UPDATE")

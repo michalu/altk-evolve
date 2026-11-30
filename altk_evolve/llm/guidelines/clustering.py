@@ -29,6 +29,7 @@ from altk_evolve.schema.guidelines import (
     resolve_guideline_category,
 )
 from altk_evolve.hooks.plugins.identity import is_merged_from_entry
+from altk_evolve.utils import call_log
 from altk_evolve.utils.utils import clean_llm_response, serialize_content
 
 logger = logging.getLogger(__name__)
@@ -476,6 +477,7 @@ def combine_cluster_with_members(
                 )
                 if content is None:
                     raise EvolveException("LLM returned None content for combine_cluster")
+                call_log.log_response(content)
                 clean_response = content
             else:
                 content = (
@@ -489,6 +491,7 @@ def combine_cluster_with_members(
                 )
                 if content is None:
                     raise EvolveException("LLM returned None content for combine_cluster")
+                call_log.log_response(content)
                 clean_response = clean_llm_response(content)
 
             consolidated = ConsolidatedGuidelineResponse.model_validate(json.loads(clean_response)).guidelines

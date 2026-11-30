@@ -60,6 +60,17 @@ def mock_sentence_transformer(request, monkeypatch):
         yield None
 
 
+@pytest.fixture(scope="function", autouse=True)
+def clear_selection_caches():
+    """Reset the process-wide embedding cache, so one test's mocked vectors (same model name,
+    same texts) never leak into another test."""
+    from altk_evolve.llm.guidelines.retrieval import clear_embedding_cache
+
+    clear_embedding_cache()
+    yield
+    clear_embedding_cache()
+
+
 @pytest.fixture
 def default_trajectory_window(monkeypatch):
     """Pin the trajectory window to its defaults: 50 steps, 2000 characters each, no tail.

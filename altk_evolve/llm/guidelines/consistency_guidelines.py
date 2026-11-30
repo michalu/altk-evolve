@@ -8,13 +8,18 @@ from typing import Any, Optional
 import yaml
 from jinja2 import Template
 from litellm import completion, get_supported_openai_params, supports_response_schema
+from litellm.exceptions import JSONSchemaValidationError
 
 from altk_evolve.config.llm import llm_settings  # noqa: F401
 from altk_evolve.config.evolve import evolve_config  # noqa: F401
 from altk_evolve.config.guideline_runtime import GuidelineRuntime
 from altk_evolve.llm.guidelines.consistency_analyzer.consistency_analysis import analyze_consistency
 from altk_evolve.llm.guidelines.consistency_analyzer.resampling import resample_trajectory
-from altk_evolve.llm.guidelines.guidelines import parse_guideline_response, parse_openai_agents_trajectory
+from altk_evolve.llm.guidelines.guidelines import (
+    parse_guideline_response,
+    parse_openai_agents_trajectory,
+    raw_response_from_schema_rejection,
+)
 from altk_evolve.llm.guidelines.segmentation import SEGMENTATION_MIN_STEPS, one_pass_task_description, subtask_slices
 
 from altk_evolve.config.guidelines import guidelines_settings
@@ -25,6 +30,7 @@ from altk_evolve.schema.guidelines import (
     GuidelineGenerationResponse,
     GuidelineGenerationResult,
 )
+from altk_evolve.utils import call_log
 from altk_evolve.utils.utils import clean_llm_response
 
 logger = logging.getLogger(__name__)
@@ -514,17 +520,20 @@ def _generate_guideline_result(
     )
 
     if constrained_decoding_supported:
-        raw = (
-            completion(
-                model=options.guidelines_model,
-                messages=llm_messages,
-                response_format=GuidelineGenerationResponse,
-                custom_llm_provider=options.custom_llm_provider,
-                enable_json_schema_validation=constrained_decoding_supported,
+        try:
+            raw = (
+                completion(
+                    model=options.guidelines_model,
+                    messages=llm_messages,
+                    response_format=GuidelineGenerationResponse,
+                    custom_llm_provider=options.custom_llm_provider,
+                    enable_json_schema_validation=constrained_decoding_supported,
+                )
+                .choices[0]
+                .message.content
             )
-            .choices[0]
-            .message.content
-        )
+        except JSONSchemaValidationError as e:
+            raw = raw_response_from_schema_rejection(e, "consistency")
     else:
         raw = (
             completion(
@@ -536,6 +545,7 @@ def _generate_guideline_result(
             .choices[0]
             .message.content
         )
+    call_log.log_response(raw)
     clean_response = clean_llm_response(raw)
 
     if not clean_response:
@@ -854,17 +864,20 @@ def _generate_fast_guideline_result(
     )
 
     if constrained_decoding_supported:
-        raw = (
-            completion(
-                model=options.guidelines_model,
-                messages=llm_messages,
-                response_format=GuidelineGenerationResponse,
-                custom_llm_provider=options.custom_llm_provider,
-                enable_json_schema_validation=constrained_decoding_supported,
+        try:
+            raw = (
+                completion(
+                    model=options.guidelines_model,
+                    messages=llm_messages,
+                    response_format=GuidelineGenerationResponse,
+                    custom_llm_provider=options.custom_llm_provider,
+                    enable_json_schema_validation=constrained_decoding_supported,
+                )
+                .choices[0]
+                .message.content
             )
-            .choices[0]
-            .message.content
-        )
+        except JSONSchemaValidationError as e:
+            raw = raw_response_from_schema_rejection(e, "fast consistency")
     else:
         raw = (
             completion(
@@ -876,6 +889,7 @@ def _generate_fast_guideline_result(
             .choices[0]
             .message.content
         )
+    call_log.log_response(raw)
     clean_response = clean_llm_response(raw)
 
     if not clean_response:

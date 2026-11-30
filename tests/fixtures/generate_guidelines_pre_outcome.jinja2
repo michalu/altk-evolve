@@ -46,6 +46,16 @@ Exclude:
 
 A routine exchange or a confident answer does not by itself contain a reusable lesson. Uncertainty alone does not establish one either. If nothing meets this threshold, return {"guidelines": []}. An empty list is a valid and preferred result over low-value guidelines, including when a structured response schema is supplied.
 
+
+# Conditional guidelines
+The agent will see only the guideline text, without the task, the trajectory, or this trigger field. Write the "content" of every guideline so that it is self-contained: if the guideline applies only in a particular situation, state that condition at the start of the content. The condition must be something the agent can recognize from the user's message or the tool results. Do not turn a behavior the user asked for in this task into a general rule.
+Example: not "Present the query and wait for approval." but "If the user asks to review or approve the query before it is executed, present the query and wait for approval before running it."
+When the right behavior depends on what the user wants, name the signal that tells the cases apart and state the opposite case too, so the guideline is not applied to a request that looks similar but asks for the reverse.
+Example: not "Give the user the check to run; don't run it yourself." but "If the user asks how to check something (they will run it themselves), give them the check and wait for their result. If they ask you to check it, or do not say who runs it, run it yourself."
+When the user does not say who runs the checks (for example "guide me through the change" or "help me change X"), the agent runs them with its own tools. Never write a guideline that tells the agent not to run a check, or to hand the user a query instead, unless its condition requires the user to have said they will run it themselves.
+
+
+
 {% if not constrained_decoding_supported %}
 **Output Format (JSON):**
 ```json

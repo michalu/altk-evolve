@@ -59,6 +59,40 @@ class TestSelectGuidelines:
         mock_st.return_value = model
         return model
 
+    def test_threshold_drops_candidates_below_it(self, mock_st):
+        self._model(mock_st)
+        # Task is about spotify: the spotify source task scores 1.0, the venmo one 0.0 (orthogonal).
+        match = _make_entity("m", "Spotify search tip", task_description="spotify task")
+        other = _make_entity("o", "Venmo rule", task_description="venmo task")
+
+        sel = select_guidelines([match, other], "do something on spotify", top_k=5, threshold=0.7, embedding_model="test")
+
+        assert [e.id for e in sel.retrieved] == ["m"]
+
+    def test_threshold_can_leave_nothing_retrieved(self, mock_st):
+        self._model(mock_st)
+        other = _make_entity("o", "Venmo rule", task_description="venmo task")
+
+        sel = select_guidelines([other], "do something on spotify", top_k=5, threshold=0.7, embedding_model="test")
+
+        assert sel.all == []
+
+    def test_threshold_never_drops_the_core(self, mock_st):
+        self._model(mock_st)
+        core = _make_entity("c", "Handle email pagination", task_description="email task", support=3)
+
+        sel = select_guidelines([core], "do something on spotify", top_k=5, core_support=3, threshold=0.7, embedding_model="test")
+
+        assert [e.id for e in sel.core] == ["c"]
+
+    def test_default_threshold_keeps_every_candidate(self, mock_st):
+        self._model(mock_st)
+        other = _make_entity("o", "Venmo rule", task_description="venmo task")
+
+        sel = select_guidelines([other], "do something on spotify", top_k=5, embedding_model="test")
+
+        assert [e.id for e in sel.retrieved] == ["o"]
+
     def test_core_always_included_regardless_of_similarity(self, mock_st):
         self._model(mock_st)
         # Core (support 3) is about email; task is about spotify -> dissimilar, still included.
@@ -272,6 +306,22 @@ def test_format_selection_renders_core_and_retrieved():
 
 
 @pytest.mark.unit
+def test_format_selection_without_core_has_no_empty_section():
+    retrieved = [_make_entity("r", "Use exact match search", support=1)]
+    text = format_selection(GuidelineSelection(core=[], retrieved=retrieved))
+    lines = text.splitlines()
+    assert lines[0].startswith("Guidelines retrieved from similar past tasks")
+    assert lines[1] == "- Use exact match search"
+    assert "Additional task-specific guidelines" not in text
+    assert "\n\n\n" not in text
+
+
+@pytest.mark.unit
+def test_format_selection_empty_selection_is_empty_text():
+    assert format_selection(GuidelineSelection(core=[], retrieved=[])) == ""
+
+
+@pytest.mark.unit
 class TestClientSelectGuidelines:
     def test_select_guidelines_filters_evidence_and_delegates(self):
         from altk_evolve.frontend.client.evolve_client import EvolveClient
@@ -418,3 +468,130 @@ class TestAttributedGuidelines:
         assert out["entity_ids"] == ["core", "specific"]
         assert "Always name the owner" in out["text"]
         assert "Lead with the decision" in out["text"]
+
+
+@pytest.mark.unit
+def test_embed_cache_encodes_each_text_once():
+    from altk_evolve.llm.guidelines import retrieval
+
+    model = MagicMock()
+    model.encode = MagicMock(side_effect=_mock_encode)
+    with patch("altk_evolve.llm.guidelines.retrieval._get_sentence_transformer", return_value=model):
+        first = retrieval._embed(["spotify task", "venmo task"], "m")
+        second = retrieval._embed(["venmo task", "email task", "spotify task"], "m")
+
+    # The second call encodes only the text it had not seen; order and values follow the request.
+    assert [call.args[0] for call in model.encode.call_args_list] == [["spotify task", "venmo task"], ["email task"]]
+    np.testing.assert_array_equal(second[0], first[1])
+    np.testing.assert_array_equal(second[2], first[0])
+    np.testing.assert_array_equal(second[1], [0.0, 0.0, 1.0])
+
+
+@pytest.mark.unit
+class TestPerformerGate:
+    PATTERNS = [r"\bhow (do|can|should|would|could) (i|we)\b"]
+
+    def _g(self, entity_id: str, performed_by: str | None) -> RecordedEntity:
+        entity = _make_entity(entity_id, f"rule {entity_id}")
+        if performed_by is not None:
+            entity.metadata["performed_by"] = performed_by
+        return entity
+
+    def test_conversation_performer(self):
+        from altk_evolve.llm.guidelines.retrieval import conversation_performer
+
+        assert conversation_performer("How do I check the current value, then change it?", self.PATTERNS) == "user"
+        assert conversation_performer("Check the current value and walk me through the change.", self.PATTERNS) == "agent"
+        assert conversation_performer("Guide me through the change and its implications.", self.PATTERNS) == "agent"
+
+    def test_filter_keeps_matching_any_and_unlabelled(self):
+        from altk_evolve.llm.guidelines.retrieval import filter_by_performer
+
+        pool = [self._g("u", "user"), self._g("a", "agent"), self._g("x", "any"), self._g("n", None), self._g("z", "bogus")]
+
+        agent = filter_by_performer(pool, "Guide me through the change.", self.PATTERNS)
+        user = filter_by_performer(pool, "How do I check it?", self.PATTERNS)
+
+        assert [e.id for e in agent] == ["a", "x", "n", "z"]
+        assert [e.id for e in user] == ["u", "x", "n", "z"]
+
+    def test_default_patterns_classify_how_do_i(self):
+        from altk_evolve.config.evolve import EvolveConfig
+        from altk_evolve.llm.guidelines.retrieval import conversation_performer
+
+        patterns = EvolveConfig().retrieval_user_runs_patterns
+        assert conversation_performer("How do I check the setting and enable it?", patterns) == "user"
+        assert conversation_performer("What should I run to verify it?", patterns) == "user"
+        assert conversation_performer("Check the setting yourself and enable it.", patterns) == "agent"
+        assert conversation_performer("First check for active connections, then walk me through it.", patterns) == "agent"
+
+
+def _client(tmp_path, **config):
+    from altk_evolve.config.evolve import EvolveConfig
+    from altk_evolve.config.filesystem import FilesystemSettings
+    from altk_evolve.frontend.client.evolve_client import EvolveClient
+
+    return EvolveClient(config=EvolveConfig(backend="filesystem", settings=FilesystemSettings(data_dir=str(tmp_path)), **config))
+
+
+def _labelled(entity_id: str, label: str | None, task: str = "") -> RecordedEntity:
+    entity = _make_entity(entity_id, f"rule {entity_id}", task_description=task)
+    if label is not None:
+        entity.metadata["performed_by"] = label
+    return entity
+
+
+@pytest.mark.unit
+class TestPerformerGateWiring:
+    def test_gate_drops_other_performer_before_retrieval(self, tmp_path):
+        client = _client(tmp_path, retrieval_performer_gate=True)
+        client.get_all_entities = MagicMock(return_value=[_labelled("u", "user"), _labelled("a", "agent"), _labelled("x", "any")])
+        with patch("altk_evolve.llm.guidelines.retrieval.select_guidelines", return_value=GuidelineSelection()) as sel:
+            client.select_guidelines("ns", "Guide me through the change.")
+
+        assert [e.id for e in sel.call_args.args[0]] == ["a", "x"]
+        assert sel.call_args.kwargs["threshold_for"] is None
+
+    def test_gate_off_passes_everything(self, tmp_path):
+        client = _client(tmp_path)
+        client.get_all_entities = MagicMock(return_value=[_labelled("u", "user"), _labelled("a", "agent")])
+        with patch("altk_evolve.llm.guidelines.retrieval.select_guidelines", return_value=GuidelineSelection()) as sel:
+            client.select_guidelines("ns", "Guide me through the change.")
+
+        assert [e.id for e in sel.call_args.args[0]] == ["u", "a"]
+
+    def test_user_label_threshold_only_in_user_conversations(self, tmp_path):
+        client = _client(tmp_path, retrieval_performer_gate=True, retrieval_threshold=0.75, retrieval_user_label_threshold=0.5)
+        client.get_all_entities = MagicMock(return_value=[_labelled("u", "user"), _labelled("x", "any")])
+        with patch("altk_evolve.llm.guidelines.retrieval.select_guidelines", return_value=GuidelineSelection()) as sel:
+            client.select_guidelines("ns", "How do I check it?")
+            threshold_for = sel.call_args.kwargs["threshold_for"]
+            client.select_guidelines("ns", "Check it yourself.")
+
+        assert threshold_for(_labelled("u", "user")) == 0.5
+        assert threshold_for(_labelled("x", "any")) == 0.75
+        assert sel.call_args.kwargs["threshold_for"] is None
+
+
+@pytest.mark.unit
+@patch("altk_evolve.llm.guidelines.retrieval._get_sentence_transformer")
+class TestPerCandidateThreshold:
+    def test_lower_threshold_admits_a_weaker_match(self, mock_st):
+        model = MagicMock()
+        model.encode = _mock_encode
+        mock_st.return_value = model
+        # "spotify" query: the venmo-task guideline scores 0.0, the mixed one ~0.71.
+        strong = _make_entity("s", "Spotify tip", task_description="spotify task")
+        mixed = _make_entity("m", "Mixed tip", task_description="some task")
+        plain = select_guidelines([strong, mixed], "spotify", top_k=5, threshold=0.75, embedding_model="test")
+        relaxed = select_guidelines(
+            [strong, mixed],
+            "spotify",
+            top_k=5,
+            threshold=0.75,
+            threshold_for=lambda e: 0.5 if e.id == "m" else 0.75,
+            embedding_model="test",
+        )
+
+        assert [e.id for e in plain.retrieved] == ["s"]
+        assert [e.id for e in relaxed.retrieved] == ["s", "m"]

@@ -36,6 +36,12 @@ class LLMSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="EVOLVE_", env_file=".env", extra="ignore")
     guidelines_model: str = Field(default_factory=_default_guidelines_model_name)
     conflict_resolution_model: str = Field(default_factory=_default_model_name)
+    # Output budget for one conflict-resolution reply (EVOLVE_CONFLICT_RESOLUTION_MAX_TOKENS).
+    # Without it the provider default applies: LiteLLM's Anthropic default of 4096, shared
+    # with thinking tokens, cut replies off at ~10k characters once a call compared 12-15
+    # guidelines, and the whole write was lost. 0 sends no limit. Groq GPT-OSS keeps its
+    # own measured budget.
+    conflict_resolution_max_tokens: int = Field(default=16000, ge=0)
     fact_extraction_model: str = Field(default_factory=_default_model_name)
     categorization_mode: Literal["predefined", "dynamic", "hybrid"] = "predefined"
     allow_dynamic_categories: bool = False

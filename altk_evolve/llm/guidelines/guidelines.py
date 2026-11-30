@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from jinja2 import Template
 from altk_evolve.telemetry import model_completion as completion
 from litellm import get_supported_openai_params, supports_response_schema
+from litellm.exceptions import JSONSchemaValidationError
 from pydantic import ValidationError
 
 from altk_evolve.config.llm import llm_settings  # noqa: F401
@@ -19,10 +20,13 @@ from altk_evolve.llm.guidelines.segmentation import SEGMENTATION_MIN_STEPS, one_
 from altk_evolve.schema.exceptions import EvolveException
 from altk_evolve.schema.guidelines import (
     DEFAULT_TASK_DESCRIPTION,
+    EvidencedGuideline,
+    EvidencedGuidelineGenerationResponse,
     Guideline,
     GuidelineGenerationResponse,
     GuidelineGenerationResult,
 )
+from altk_evolve.utils import call_log
 from altk_evolve.utils.utils import clean_llm_response
 
 if TYPE_CHECKING:
@@ -115,7 +119,46 @@ def _literals_with_ambiguous_control_escapes(text: str) -> list[str]:
     return offenders
 
 
-def parse_guideline_response(clean_response: str, context: str) -> list[Guideline] | None:
+def raw_response_from_schema_rejection(error: JSONSchemaValidationError, context: str) -> str:
+    """Recover the model's text from a response litellm rejected against the response schema.
+
+    litellm validates strictly, including ``additionalProperties: false``, so one stray key on a
+    single guideline (``"links": null``) raises and throws away every guideline in the response.
+    ``parse_guideline_response`` is the real contract and already ignores unknown keys and repairs
+    the malformations models commonly emit, so the rejected text is handed back to it. A response
+    that is still unusable there is dropped and logged as before. Logged at WARNING so a model
+    that keeps tripping the strict check stays visible.
+    """
+    logger.warning(f"litellm rejected the {context} guideline response against the schema; parsing it leniently instead.")
+    return error.raw_response or ""
+
+
+def _salvage_valid_guidelines(payload: object, context: str, item_model: type[Guideline] = Guideline) -> list[Guideline]:
+    """Validate the items of a ``{"guidelines": [...]}`` payload one by one.
+
+    Whole-response validation fails on a single malformed item (a garbled key, a missing
+    ``content``), which used to discard every well-formed guideline next to it. Failed runs
+    produce the longest responses and are the most exposed, so keep each valid item and log
+    each dropped one with its reason. Returns an empty list when the payload is not that
+    shape or no item validates.
+    """
+    if not isinstance(payload, dict) or not isinstance(payload.get("guidelines"), list):
+        return []
+    kept: list[Guideline] = []
+    for index, item in enumerate(payload["guidelines"]):
+        try:
+            kept.append(item_model.model_validate(item))
+        except ValidationError as e:
+            reasons = "; ".join(f"{'.'.join(str(p) for p in err['loc']) or '<item>'}: {err['msg']}" for err in e.errors())
+            logger.warning(f"Dropping malformed {context} guideline #{index}: {reasons}. Item: {repr(str(item)[:300])}")
+    return kept
+
+
+def parse_guideline_response(
+    clean_response: str,
+    context: str,
+    response_model: type[GuidelineGenerationResponse] | type[EvidencedGuidelineGenerationResponse] = GuidelineGenerationResponse,
+) -> list[Guideline] | None:
     """Parse a guideline-generation LLM response, repairing the malformations models
     commonly emit, and log whichever repair was needed.
 
@@ -159,13 +202,26 @@ def parse_guideline_response(clean_response: str, context: str) -> list[Guidelin
         payloads: list[tuple[str, object]] = [("", parsed)]
         if isinstance(parsed, list):
             payloads.append(('wrapped a bare array under "guidelines"', {"guidelines": parsed}))
+        if isinstance(parsed, dict) and isinstance(parsed.get("guidelines"), str):
+            # A model without enforced schema sometimes returns the array JSON-encoded as a string.
+            try:
+                decoded = json.loads(parsed["guidelines"])
+            except JSONDecodeError as e:
+                first_error = first_error or e
+            else:
+                payloads.append(('decoded a string-encoded "guidelines" array', {**parsed, "guidelines": decoded}))
 
         for shape_repair, payload in payloads:
             try:
-                guidelines = GuidelineGenerationResponse.model_validate(payload).guidelines
+                guidelines = list(response_model.model_validate(payload).guidelines)
             except ValidationError as e:
                 first_error = first_error or e
-                continue
+                item_model = response_model.model_fields["guidelines"].annotation.__args__[0]  # type: ignore[union-attr]
+                salvaged = _salvage_valid_guidelines(payload, context, item_model)
+                if not salvaged:
+                    continue
+                guidelines = salvaged
+                shape_repair = "; ".join(r for r in (shape_repair, "dropped malformed guideline item(s)") if r)
             repairs = [r for r in (parse_repair, shape_repair) if r]
             # Only a response that needed the backslash repair is suspect: that is the
             # evidence the model was not escaping backslashes, which is what makes its
@@ -208,6 +264,75 @@ def trajectory_step_window(total_steps: int, *, max_steps: int, tail_steps: int)
         return total_steps, 0
     tail = min(max(tail_steps, 0), max_steps - 1)
     return max_steps - tail, tail
+
+
+def _tool_message_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [part.get("text", "") if isinstance(part, dict) else str(part) for part in content]
+        return "\n".join(p for p in parts if p)
+    return "" if content is None else json.dumps(content, ensure_ascii=False, default=str)
+
+
+def _observation_step(message: dict, earlier_steps: list[dict]) -> dict:
+    """A ``role: "tool"`` message as an observation step, named after the call it answers."""
+    call_id = message.get("tool_call_id")
+    call_name = next(
+        (s.get("name") for s in reversed(earlier_steps) if s["type"] == "action" and call_id and s.get("call_id") == call_id), None
+    )
+    text = _tool_message_text(message.get("content"))
+    return {
+        "type": "observation",
+        "content": text if text.strip() else "(no output)",
+        "raw": message,
+        "call_id": call_id,
+        "name": message.get("name") or call_name or "tool",
+    }
+
+
+def _pair_observations_with_calls(steps: list[dict]) -> list[dict]:
+    """Move each observation directly after the action whose call it answers.
+
+    Parallel tool calls arrive as all calls first, then all results; rendered in that order
+    the generator has to guess which result belongs to which call. An observation is moved
+    back only over the calls and results of the same parallel batch (the calls of one
+    assistant message). Anything else in between (a sub-agent's own steps, the agent's
+    reasoning) means the result really arrived later, so it keeps its position: moving a
+    sub-agent's answer in front of the work that produced it would misstate the order.
+    An observation whose ``tool_call_id`` matches no earlier action also keeps its position.
+    """
+    action_at = {s.get("call_id"): i for i, s in enumerate(steps) if s["type"] == "action" and s.get("call_id")}
+    batch_calls: dict[int, set] = {}
+    for s in steps:
+        if s["type"] == "action" and s.get("call_id"):
+            batch_calls.setdefault(s.get("batch"), set()).add(s["call_id"])
+
+    def movable(index: int, step: dict) -> bool:
+        start = action_at.get(step.get("call_id"))
+        if start is None or start > index:
+            return False
+        calls = batch_calls.get(steps[start].get("batch"), set())
+        return all(
+            (between["type"] == "action" and between.get("batch") == steps[start].get("batch"))
+            or (between["type"] == "observation" and between.get("call_id") in calls)
+            for between in steps[start + 1 : index]
+        )
+
+    attached: dict[str, list[dict]] = {}
+    moved: set[int] = set()
+    for index, step in enumerate(steps):
+        if step["type"] == "observation" and movable(index, step):
+            attached.setdefault(step["call_id"], []).append(step)
+            moved.add(index)
+    paired: list[dict] = []
+    for index, step in enumerate(steps):
+        if index in moved:
+            continue
+        paired.append(step)
+        if step["type"] == "action" and step.get("call_id") in attached:
+            paired.extend(attached.pop(step["call_id"]))
+    return paired
 
 
 def parse_openai_agents_trajectory(
@@ -256,6 +381,10 @@ def parse_openai_agents_trajectory(
                 task_instruction = message["content"]
             else:
                 raise EvolveException("First user message was not a task instruction.")
+        elif message.get("role") == "user" and options.trajectory_include_user_messages:
+            text = _tool_message_text(message.get("content"))
+            if text.strip():
+                agent_steps.append({"type": "user", "content": text, "raw": message})
 
         # Extract assistant reasoning/messages
         if message.get("role") == "assistant":
@@ -292,6 +421,8 @@ def parse_openai_agents_trajectory(
                                 "type": "action",
                                 "content": function_description,
                                 "raw": assistant_response,
+                                "call_id": assistant_response["id"],
+                                "batch": id(message),
                             }
                         )
                     else:
@@ -328,9 +459,18 @@ def parse_openai_agents_trajectory(
                             "type": "action",
                             "content": function_description,
                             "raw": call,
+                            "call_id": call.get("id"),
+                            "name": name,
+                            "batch": id(message),
                         }
                     )
             # Any other shape (e.g. empty content and no tool_calls) contributes no steps.
+
+        elif message.get("role") == "tool" and options.trajectory_include_tool_results:
+            agent_steps.append(_observation_step(message, agent_steps))
+
+    if options.trajectory_include_tool_results:
+        agent_steps = _pair_observations_with_calls(agent_steps)
 
     head, tail = trajectory_step_window(len(agent_steps), max_steps=options.trajectory_max_steps, tail_steps=options.trajectory_tail_steps)
     steps_omitted = len(agent_steps) - head - tail
@@ -355,22 +495,206 @@ def parse_openai_agents_trajectory(
         content = step["content"]
         # Truncate long content
         if len(content) > max_step_chars:
-            content = content[:max_step_chars] + "..."
+            if step_type in ("observation", "user"):
+                # Say how much is missing: an observation is evidence, and a silent cut makes
+                # absent rows look like rows the tool never returned.
+                content = content[:max_step_chars] + f"\n[... {len(content) - max_step_chars} more characters omitted]"
+            else:
+                content = content[:max_step_chars] + "..."
 
         if step_type == "reasoning":
             steps_list.append(f"**Step {i} - Reasoning:**\n{content}")
         elif step_type == "action":
             steps_list.append(f"**Step {i} - Action:**\n{content}")
+        elif step_type == "observation":
+            steps_list.append(f"**Step {i} - Observation ({step['name']}):**\n{content}")
+        elif step_type == "user":
+            steps_list.append(f"**Step {i} - User:**\n{content}")
 
     return {
         "task_instruction": task_instruction or DEFAULT_TASK_DESCRIPTION,
         "trajectory_summary": "\n\n".join(steps_list),
         "steps_list": steps_list,
         "function_calls": function_calls,
-        "num_steps": len([s for s in kept if s is not None and s["type"] in ["action", "reasoning"]]),
+        "num_steps": len([s for s in kept if s is not None and s["type"] in ["action", "reasoning", "observation", "user"]]),
         "steps_omitted": steps_omitted,
         "marker_index": head if tail else None,
     }
+
+
+_STEP_LABEL_RE = re.compile(r"^\*\*Step (\d+) - ", re.MULTILINE)
+
+
+def _keep_evidenced_durable(guidelines: list[Guideline], trajectory_slice: str) -> list[Guideline]:
+    """Drop guidelines that are not tied to the trajectory or would not hold in a later run.
+
+    A guideline must cite at least one step shown in this slice; cited steps outside it are
+    removed. ``environment`` guidelines (a transient auth error, timeout or outage turned into
+    a rule) and ``hypothesis`` guidelines (a cause the agent inferred but never confirmed)
+    actively mislead future runs, so they are dropped, not stored. Each drop is logged.
+    """
+    shown = {int(n) for n in _STEP_LABEL_RE.findall(trajectory_slice)}
+    kept: list[Guideline] = []
+    for guideline in guidelines:
+        if not isinstance(guideline, EvidencedGuideline):
+            kept.append(guideline)
+            continue
+        if guideline.scope != "durable":
+            logger.info(f"Dropping {guideline.scope} guideline (not durable): {guideline.content[:200]!r}")
+            continue
+        cited = [n for n in dict.fromkeys(guideline.evidence_steps) if n in shown]
+        if not cited:
+            logger.info(
+                f"Dropping guideline without evidence in the shown steps (cited {guideline.evidence_steps}): {guideline.content[:200]!r}"
+            )
+            continue
+        kept.append(guideline.model_copy(update={"evidence_steps": cited}))
+    return kept
+
+
+def _retry_unparseable(
+    clean_response: str, llm_messages: list[dict], options: GuidelineRuntime, response_model
+) -> tuple[str, list[Guideline] | None]:
+    """Ask once for a corrected response when the first one could not be parsed at all.
+
+    Without an enforced schema a model occasionally returns broken JSON (a stray bracket, the
+    array encoded as a string), and every guideline in it was lost. One follow-up in the same
+    conversation asks for the same guidelines as valid JSON; if that fails too, nothing is stored.
+    """
+    ask = (
+        "Your previous response is not valid JSON in the required shape. Return the same guidelines again as "
+        'ONLY valid JSON: {"guidelines": [ {...}, ... ]}, where "guidelines" is an array of objects (not a string). '
+        "Do not change their content."
+    )
+    messages = dispatch_llm_pre_call(
+        [*llm_messages, {"role": "assistant", "content": clean_response}, {"role": "user", "content": ask}],
+        purpose="guideline_generation",
+        model=options.guidelines_model,
+    )
+    try:
+        raw = (
+            completion(model=options.guidelines_model, messages=messages, custom_llm_provider=options.custom_llm_provider)
+            .choices[0]
+            .message.content
+        )
+    except Exception as e:
+        logger.warning(f"Retry of an unparseable guideline response failed: {e}")
+        return clean_response, None
+    call_log.log_response(raw)
+    retried = clean_llm_response(raw or "")
+    parsed = parse_guideline_response(retried, "standard (retry)", response_model) if retried else None
+    if parsed is not None:
+        logger.info(f"Recovered an unparseable guideline response with one retry ({len(parsed)} guideline(s)).")
+        return retried, parsed
+    return clean_response, None
+
+
+def _fill_missing_evidence(clean_response: str, llm_messages: list[dict], options: GuidelineRuntime) -> list[Guideline]:
+    """Ask once for the evidence fields of guidelines that came back without them.
+
+    The schema requires ``evidence_steps`` and ``scope``, but a provider that does not enforce
+    the schema (an OpenAI-compatible proxy in front of another model) can still return an item
+    without them. Validation then drops a guideline that is otherwise fine, often a good one.
+    Instead the model is asked, in the same conversation, for just those two fields of just
+    those items. Anything that still does not validate is dropped and logged, as before.
+    """
+    try:
+        payload = json.loads(clean_response)
+    except JSONDecodeError:
+        try:
+            payload = json.loads(_escape_lone_backslashes(clean_response))
+        except JSONDecodeError:
+            return []
+    items = payload.get("guidelines") if isinstance(payload, dict) else payload
+    missing: dict[int, Guideline] = {}
+    performers: dict[int, object] = {}  # performed_by as first returned; Guideline itself has no such field
+    for index, item in enumerate(items if isinstance(items, list) else []):
+        if isinstance(item, dict) and ("evidence_steps" not in item or "scope" not in item):
+            try:
+                missing[index] = Guideline.model_validate(item)
+            except ValidationError:
+                continue
+            if item.get("performed_by") is not None:
+                performers[index] = item["performed_by"]
+    if not missing:
+        return []
+    listed = "; ".join(f"#{i}: {g.content[:120]!r}" for i, g in missing.items())
+    ask = (
+        f'These guidelines in your answer are missing "evidence_steps" and "scope": {listed}. '
+        'Return ONLY JSON of the form {"items": [{"index": <the # number>, "evidence_steps": [<step numbers>], '
+        '"scope": "durable" | "environment" | "hypothesis"}]} with one item for each of them.'
+    )
+    messages = dispatch_llm_pre_call(
+        [*llm_messages, {"role": "assistant", "content": clean_response}, {"role": "user", "content": ask}],
+        purpose="guideline_generation",
+        model=options.guidelines_model,
+    )
+    try:
+        raw = (
+            completion(model=options.guidelines_model, messages=messages, custom_llm_provider=options.custom_llm_provider)
+            .choices[0]
+            .message.content
+        )
+        call_log.log_response(raw)
+        answer = json.loads(clean_llm_response(raw or ""))
+    except Exception as e:
+        logger.warning(f"Could not get evidence for {len(missing)} guideline(s); dropping them: {e}")
+        return []
+    filled: list[Guideline] = []
+    for entry in answer.get("items", []) if isinstance(answer, dict) else []:
+        index = entry.get("index") if isinstance(entry, dict) else None
+        guideline = missing.pop(index, None) if isinstance(entry, dict) else None
+        if guideline is None:
+            continue
+        try:
+            filled.append(
+                EvidencedGuideline.model_validate(
+                    {
+                        **guideline.model_dump(exclude={"support", "evidence"}),
+                        "evidence_steps": entry.get("evidence_steps"),
+                        "scope": entry.get("scope"),
+                        **({"performed_by": performers[index]} if index in performers else {}),
+                    }
+                )
+            )
+        except ValidationError as e:
+            logger.warning(f"Dropping guideline whose evidence came back invalid: {e.errors()[0]['msg']}: {guideline.content[:200]!r}")
+    if filled:
+        logger.info(f"Recovered evidence for {len(filled)} guideline(s) with a follow-up request.")
+    for guideline in missing.values():
+        logger.warning(f"Dropping guideline the follow-up did not cover: {guideline.content[:200]!r}")
+    return filled
+
+
+_MAX_TOOLS_CATALOG_CHARS = 3000
+
+
+def render_tools_catalog(tools: list[dict] | None) -> str:
+    """One line per tool the agent could call: name and the first line of its description.
+
+    Accepts OpenAI tool definitions (``{"type": "function", "function": {...}}``) and flat
+    ``{"name", "description"}`` dicts. Capped at about 3,000 characters, with a marker for the rest.
+    """
+    lines: list[str] = []
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        spec = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        name = spec.get("name")
+        if not name:
+            continue
+        description = str(spec.get("description") or "").strip().splitlines()
+        first = description[0].strip() if description else ""
+        lines.append(f"- {name}: {first[:200]}" if first else f"- {name}")
+    out: list[str] = []
+    size = 0
+    for index, line in enumerate(lines):
+        if size + len(line) + 1 > _MAX_TOOLS_CATALOG_CHARS:
+            out.append(f"- ... and {len(lines) - index} more tools")
+            break
+        out.append(line)
+        size += len(line) + 1
+    return "\n".join(out)
 
 
 def _generate_guidelines_for_segment(
@@ -383,6 +707,7 @@ def _generate_guidelines_for_segment(
     supporting_context: str = "",
     outcome: "TrajectoryOutcome | None" = None,
     segmented: bool = False,
+    tools_catalog: str = "",
 ) -> GuidelineGenerationResult:
     """Generate guidelines for a single trajectory slice (full or subtask).
 
@@ -415,24 +740,32 @@ def _generate_guidelines_for_segment(
         num_steps=num_steps,
         trajectory_summary=trajectory_slice,
         constrained_decoding_supported=constrained_decoding_supported,
+        tools_catalog=tools_catalog,
+        show_observations=options.trajectory_include_tool_results,
+        show_user_messages=options.trajectory_include_user_messages,
+        require_evidence=options.guidelines_require_evidence,
         **outcome_context,
     )
 
+    response_model = EvidencedGuidelineGenerationResponse if options.guidelines_require_evidence else GuidelineGenerationResponse
     llm_messages = dispatch_llm_pre_call(
         [{"role": "user", "content": prompt}], purpose="guideline_generation", model=options.guidelines_model
     )
     if constrained_decoding_supported:
-        raw = (
-            completion(
-                model=options.guidelines_model,
-                messages=llm_messages,
-                response_format=GuidelineGenerationResponse,
-                custom_llm_provider=options.custom_llm_provider,
-                enable_json_schema_validation=constrained_decoding_supported,
+        try:
+            raw = (
+                completion(
+                    model=options.guidelines_model,
+                    messages=llm_messages,
+                    response_format=response_model,
+                    custom_llm_provider=options.custom_llm_provider,
+                    enable_json_schema_validation=constrained_decoding_supported,
+                )
+                .choices[0]
+                .message.content
             )
-            .choices[0]
-            .message.content
-        )
+        except JSONSchemaValidationError as e:
+            raw = raw_response_from_schema_rejection(e, "standard")
     else:
         raw = (
             completion(
@@ -444,12 +777,19 @@ def _generate_guidelines_for_segment(
             .choices[0]
             .message.content
         )
+    call_log.log_response(raw)
     clean_response = clean_llm_response(raw)
 
     if not clean_response:
         logger.warning(f"LLM returned empty response for guideline generation. Model: {options.guidelines_model}")
         return GuidelineGenerationResult(guidelines=[], task_description=task_description)
-    guidelines = parse_guideline_response(clean_response, "standard") or []
+    parsed = parse_guideline_response(clean_response, "standard", response_model)
+    if parsed is None:
+        clean_response, parsed = _retry_unparseable(clean_response, llm_messages, options, response_model)
+    guidelines = parsed or []
+    if options.guidelines_require_evidence:
+        guidelines = guidelines + _fill_missing_evidence(clean_response, llm_messages, options)
+        guidelines = _keep_evidenced_durable(guidelines, trajectory_slice)
     if max_guidelines is not None and len(guidelines) > max_guidelines:
         logger.info(f"Keeping the first {max_guidelines} of {len(guidelines)} guidelines the outcome prompt allows.")
         guidelines = guidelines[:max_guidelines]
@@ -462,8 +802,14 @@ def generate_guidelines(
     options: GuidelineRuntime | None = None,
     context_messages: list[dict] | None = None,
     outcome: "TrajectoryOutcome | None" = None,
+    tools: list[dict] | None = None,
+    task_description: str | None = None,
 ) -> list[GuidelineGenerationResult]:
     """Generate guidelines from a trajectory, optionally segmented into subtasks.
+
+    ``tools`` (the tools the agent could call) is shown to the generator so it can recommend
+    a tool the agent did not use. ``task_description`` overrides the task taken from the first
+    user message; set it for multi-turn sessions, where the judged request is a later turn.
 
     Segmentation is **disabled by default** (EVOLVE_SEGMENTATION_ENABLED=true enables it).
     The two modes trade off against each other, so neither is strictly better:
@@ -504,7 +850,8 @@ def generate_guidelines(
     constrained_decoding_supported = bool(not is_groq and supports_response_format and response_schema_enabled)
 
     trajectory_data = parse_openai_agents_trajectory(messages, context_messages=context_messages, options=options)
-    task_instruction = trajectory_data["task_instruction"]
+    task_instruction = task_description.strip() if task_description and task_description.strip() else trajectory_data["task_instruction"]
+    tools_catalog = render_tools_catalog(tools)
     # Real agent steps in the rendered window: the elision marker takes a list position but is
     # not a step, so it is not counted (the consistency paths gate on real steps too).
     n_steps = trajectory_data["num_steps"]
@@ -532,6 +879,7 @@ def generate_guidelines(
                 supporting_context=render_supporting_context(context_messages),
                 outcome=outcome,
                 segmented=True,
+                tools_catalog=tools_catalog,
             )
             for subtask, slice_steps, real_steps in valid_slices
         ]
@@ -547,5 +895,6 @@ def generate_guidelines(
             options=options,
             supporting_context=render_supporting_context(context_messages),
             outcome=outcome,
+            tools_catalog=tools_catalog,
         )
     ]

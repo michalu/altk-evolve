@@ -902,7 +902,7 @@ class TestOutcomePrompt:
         assert "**Task Status:** FAILED, as judged by an external evaluation" in prompt
         assert "- refund matches duplicate amount\n" in prompt
         assert "**Evaluation detail:**\nExpected 19.99\n" in prompt
-        assert "Return 1 to 3 corrective guidelines that would have prevented this failure, grounded in" in prompt
+        assert "Return at most 3 corrective guidelines that would have prevented this failure, grounded in" in prompt
         assert "An empty list is better than generic advice" in prompt
         assert "leave out task IDs" in prompt
         assert "There is no evaluation" not in prompt
@@ -924,7 +924,7 @@ class TestOutcomePrompt:
         generate_guidelines(self.MESSAGES, outcome=TrajectoryOutcome(success=False))
 
         prompt = self._prompt(self.mock_completion)
-        assert "Return 1 to 3 corrective guidelines that would have prevented this failure.\n" in prompt
+        assert "Return at most 3 corrective guidelines that would have prevented this failure.\n" in prompt
         assert "grounded in" not in prompt
 
     def test_outcome_inputs_are_bounded(self):

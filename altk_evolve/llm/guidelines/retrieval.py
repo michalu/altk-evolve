@@ -17,8 +17,11 @@ candidate pool without deleting anything from the store.
 from __future__ import annotations
 
 import logging
+import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Callable, Literal
 
 import numpy as np
 
@@ -70,9 +73,67 @@ def _source_tasks(entity: RecordedEntity) -> list[str]:
     return stored_tasks(entity) or [str(entity.content)]
 
 
+# Normalized vectors per (model, text), LRU. Selection runs at every reasoning step of an agent
+# turn and re-embeds the same guideline and source-task texts each time; with an LLM-based
+# embedding model that costs seconds per step. Vectors depend only on the model and the text.
+_EMBED_CACHE_SIZE = 8192
+_embed_cache: OrderedDict[tuple[str, str], np.ndarray] = OrderedDict()
+_embed_lock = threading.Lock()
+
+
+def clear_embedding_cache() -> None:
+    """Forget cached embeddings (tests)."""
+    with _embed_lock:
+        _embed_cache.clear()
+
+
 def _embed(texts: list[str], embedding_model: str) -> np.ndarray:
-    model = _get_sentence_transformer(embedding_model)
-    return np.asarray(model.encode(texts, normalize_embeddings=True))
+    with _embed_lock:
+        found = {t: _embed_cache[(embedding_model, t)] for t in texts if (embedding_model, t) in _embed_cache}
+        for t in found:
+            _embed_cache.move_to_end((embedding_model, t))
+    missing = list(dict.fromkeys(t for t in texts if t not in found))
+    if missing:
+        model = _get_sentence_transformer(embedding_model)
+        vectors = np.asarray(model.encode(missing, normalize_embeddings=True))
+        with _embed_lock:
+            for t, v in zip(missing, vectors):
+                found[t] = v
+                _embed_cache[(embedding_model, t)] = v
+            while len(_embed_cache) > _EMBED_CACHE_SIZE:
+                _embed_cache.popitem(last=False)
+    return np.asarray([found[t] for t in texts])
+
+
+Performer = Literal["user", "agent"]
+
+
+def conversation_performer(task_query: str, user_runs_patterns: list[str]) -> Performer:
+    """Who is expected to run the checks and commands in this conversation.
+
+    ``"user"`` when the user says they will run them (any pattern matches, case-insensitive), for
+    example "how do I check…"; otherwise ``"agent"``: an agent with tools runs the checks unless
+    the user takes that on.
+    """
+    for pattern in user_runs_patterns:
+        if re.search(pattern, task_query, flags=re.IGNORECASE):
+            return "user"
+    return "agent"
+
+
+def performer_matches(entity: RecordedEntity, performer: Performer) -> bool:
+    """False when the guideline is for the other performer. Unlabelled guidelines always match."""
+    label = (entity.metadata or {}).get("performed_by")
+    return label not in ("user", "agent") or label == performer
+
+
+def filter_by_performer(entities: list[RecordedEntity], task_query: str, user_runs_patterns: list[str]) -> list[RecordedEntity]:
+    """Drop guidelines labelled for the other performer than the one this conversation implies."""
+    performer = conversation_performer(task_query, user_runs_patterns)
+    kept = [e for e in entities if performer_matches(e, performer)]
+    if len(kept) < len(entities):
+        logger.info("Performer gate (%s): dropped %d of %d guidelines", performer, len(entities) - len(kept), len(entities))
+    return kept
 
 
 def select_guidelines(
@@ -86,6 +147,8 @@ def select_guidelines(
     near_core_thresh: float = 0.75,
     dedup_thresh: float = 0.90,
     embedding_model: str | None = None,
+    threshold: float = 0.0,
+    threshold_for: Callable[[RecordedEntity], float] | None = None,
 ) -> GuidelineSelection:
     """Select the always-on core plus the top-``top_k`` task-relevant guidelines.
 
@@ -107,6 +170,11 @@ def select_guidelines(
         dedup_thresh: Drop a candidate whose content cosine to an already-kept candidate is
             >= this.
         embedding_model: SentenceTransformer model name. Defaults to the configured model.
+        threshold: Minimum relevance (cosine of the task query to the similarity key) a
+            candidate needs to be retrieved. Applies to retrieved candidates only, never to
+            the core. ``0.0`` keeps every candidate.
+        threshold_for: Optional per-candidate threshold that replaces ``threshold`` (for example
+            a lower one for guidelines whose label matches the conversation's mode).
 
     Returns:
         A :class:`GuidelineSelection` (core first, then retrieved by descending relevance).
@@ -141,6 +209,11 @@ def select_guidelines(
     kept_content: list[np.ndarray] = []
     order = sorted(range(len(candidates)), key=lambda i: float(relevance[i]), reverse=True)
     for i in order:
+        if threshold_for is None:
+            if float(relevance[i]) < threshold:
+                break  # ``order`` is sorted by relevance, so every remaining candidate is below the threshold
+        elif float(relevance[i]) < threshold_for(candidates[i]):
+            continue
         content_vec = cand_content_emb[i]
         if core_content_emb is not None and float(np.max(core_content_emb @ content_vec)) >= near_core_thresh:
             continue
@@ -156,16 +229,21 @@ def select_guidelines(
 
 
 def format_selection(selection: GuidelineSelection) -> str:
-    """Render a selection as an injectable guidelines block (mirrors the retrieved-tips agent)."""
-    lines = [
-        "Guidelines learned from past task attempts (follow these carefully; they address the most common mistakes):",
-        "",
-    ]
-    for entity in selection.core:
-        lines.append(f"- {entity.content}")
-    if selection.retrieved:
+    """Render a selection as an injectable guidelines block (mirrors the retrieved-tips agent).
+
+    A section header is written only when the section has guidelines, so a selection
+    without a core (``core_support`` above every guideline's support) has no empty header.
+    """
+    lines: list[str] = []
+    if selection.core:
+        lines.append("Guidelines learned from past task attempts (follow these carefully; they address the most common mistakes):")
         lines.append("")
-        lines.append("Additional task-specific guidelines retrieved from similar past tasks:")
-        for entity in selection.retrieved:
-            lines.append(f"- {entity.content}")
+        lines.extend(f"- {entity.content}" for entity in selection.core)
+    if selection.retrieved:
+        if lines:
+            lines.append("")
+            lines.append("Additional task-specific guidelines retrieved from similar past tasks:")
+        else:
+            lines.append("Guidelines retrieved from similar past tasks (follow these carefully; they address the most common mistakes):")
+        lines.extend(f"- {entity.content}" for entity in selection.retrieved)
     return "\n".join(lines)

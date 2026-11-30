@@ -12,6 +12,7 @@ from altk_evolve.config.evolve import evolve_config  # noqa: F401
 from altk_evolve.config.guideline_runtime import GuidelineRuntime
 from altk_evolve.hooks.manager import dispatch_llm_pre_call
 from altk_evolve.schema.guidelines import SegmentationResponse, SubtaskSegment
+from altk_evolve.utils import call_log
 from altk_evolve.utils.utils import clean_llm_response
 
 logger = logging.getLogger(__name__)
@@ -137,6 +138,7 @@ def segment_trajectory(messages: list[dict], *, options: GuidelineRuntime | None
                     .choices[0]
                     .message.content
                 )
+            call_log.log_response(raw)
             clean_response = clean_llm_response(raw)
 
             if not clean_response:

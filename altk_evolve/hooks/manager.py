@@ -881,10 +881,16 @@ def dispatch_memory_post_read(
 
 def dispatch_llm_pre_call(messages: list[dict], purpose: str, model: str | None = None) -> list[dict]:
     """Fire llm_pre_call just before a litellm completion; return the (possibly redacted) messages."""
+    from altk_evolve.utils import call_log
+
     if not hooks_active(HookType.LLM_PRE_CALL):
+        call_log.log_prompt(purpose, model, messages)
         return messages
     payload = active_payload_cls(HookType.LLM_PRE_CALL)(messages=copy.deepcopy(messages), purpose=purpose, model=model)
     modified = _invoke(HookType.LLM_PRE_CALL, payload)
     if modified is None:
+        call_log.log_prompt(purpose, model, messages)
         return messages
-    return list(modified.messages)
+    final = list(modified.messages)
+    call_log.log_prompt(purpose, model, final)
+    return final

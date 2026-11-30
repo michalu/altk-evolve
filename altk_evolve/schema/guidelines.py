@@ -2,6 +2,7 @@ import logging
 import re
 from dataclasses import dataclass
 from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 from typing import Literal
 
 logger = logging.getLogger(__name__)
@@ -66,12 +67,18 @@ class Guideline(BaseModel):
     category: GuidelineCategory
     trigger: str = Field(description="When to apply this guideline")
     implementation_steps: list[str] = Field(default_factory=list, description="Specific steps to implement this guideline")
-    support: int = Field(
+    # ``support`` and ``evidence`` are filled in by the pipeline after generation (the processor
+    # sets them from the trajectory outcome, consolidation derives them from ``source_indices``),
+    # never taken from the model. ``SkipJsonSchema`` keeps them out of the response schema sent to
+    # the LLM: otherwise Pydantic lists them under ``required`` (a field with a default is still
+    # emitted as required for constrained decoding), and a model that omits them — as it should —
+    # is rejected by litellm's local JSON-schema validation, losing every guideline in the response.
+    support: SkipJsonSchema[int] = Field(
         default=1,
         ge=1,
         description="Number of source guidelines merged into this one. Conserved across consolidation (dosage signal).",
     )
-    evidence: Evidence | None = Field(
+    evidence: SkipJsonSchema[Evidence | None] = Field(
         default=None,
         description="Whether the backing trajectories succeeded, failed, or both. None when unknown.",
     )
@@ -104,6 +111,50 @@ class Guideline(BaseModel):
 
 class GuidelineGenerationResponse(BaseModel):
     guidelines: list[Guideline]
+
+
+GuidelineScope = Literal["durable", "environment", "hypothesis"]
+GuidelinePerformer = Literal["user", "agent", "any"]
+
+
+class EvidencedGuideline(Guideline):
+    """A guideline from the standard generator, tied to the trajectory steps that support it.
+
+    Only the standard path asks for these fields; consistency and consolidation keep the plain
+    :class:`Guideline` schema, so their constrained-decoding schemas are unchanged.
+    """
+
+    # Required, not defaulted: with a default the response schema marks them optional, and a
+    # model under constrained decoding leaves them out, so a good guideline is then dropped as
+    # uncited. A missing field fails that one item only (parse_guideline_response salvages the rest).
+    evidence_steps: list[int] = Field(
+        description="Numbers of the trajectory steps (the N in 'Step N') whose content this guideline relies on",
+    )
+    scope: GuidelineScope = Field(
+        description=(
+            "durable: holds whenever the trigger occurs; environment: caused by a transient condition of this run "
+            "(an auth error, a timeout, an outage); hypothesis: rests on a cause the agent inferred but did not confirm"
+        ),
+    )
+    # Who performs the checks and commands the guideline is about. Retrieval uses it to keep
+    # "give the user the check and wait" lessons out of conversations where the agent is expected to
+    # check things itself (and the other way round), which topic similarity cannot tell apart.
+    # Defaulted, not required: a reply that leaves it out (a provider without enforced schemas, or
+    # the evidence follow-up) keeps the guideline as "any", which retrieval never filters out.
+    performed_by: GuidelinePerformer = Field(
+        default="any",
+        description=(
+            "user: the guideline leaves to the user a check or read the agent could run itself (do not run it, hand "
+            "the user the query, wait for their pasted result); it applies only when the user said they will run the "
+            "checks. agent: applies only when the agent runs the checks with its own tools. any: otherwise, including "
+            "steps only the user can run (changes or commands the agent has no tool for) and replies to what the user "
+            "reports after running them"
+        ),
+    )
+
+
+class EvidencedGuidelineGenerationResponse(BaseModel):
+    guidelines: list[EvidencedGuideline]
 
 
 class ConsolidatedGuideline(Guideline):

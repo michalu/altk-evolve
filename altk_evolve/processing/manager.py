@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from altk_evolve.telemetry import traced, operation as telemetry_operation
+from altk_evolve.utils import call_log
 
 import hashlib
 import json
@@ -95,6 +96,8 @@ class GeneratedProcessing:
     batches: list[tuple[ProcessorResult, dict]]
     conflict_settings_json: str
     batch: TrajectoryBatch | None = None
+    # The run's call log (see altk_evolve.utils.call_log), so persist() can log conflict resolution too.
+    call_log: Any = None
 
 
 class ProcessingManager:
@@ -283,6 +286,16 @@ class ProcessingManager:
         """Execute plugins once without acquiring an entity-storage transaction."""
         trajectory = Trajectory.model_validate(trajectory)
         operation_id = str(uuid.uuid4())
+        # No-op unless EVOLVE_CALL_LOG_DIR is set; see altk_evolve.utils.call_log.
+        with call_log.call(trajectory, operation_id) as log:
+            generated = self._generate(trajectory, plan=plan, skipped=skipped, operation_id=operation_id)
+            log.result(generated.result)
+            generated.call_log = log
+        return generated
+
+    def _generate(
+        self, trajectory: Trajectory, *, plan: ProcessingPlan, skipped: set[str] | None, operation_id: str
+    ) -> GeneratedProcessing:
         context = ProcessorContext(operation_id)
         manifest = plan.manifest()
         provenance = {
@@ -333,6 +346,10 @@ class ProcessingManager:
         deletion target aborts that commit, leaving its checkpoint absent for a
         later delivery. Already committed processors remain complete.
         """
+        with call_log.resume(generated.call_log):
+            return self._persist(generated, client=client, namespace_id=namespace_id)
+
+    def _persist(self, generated: GeneratedProcessing, *, client: Any, namespace_id: str) -> ProcessingResult:
         updates: list[dict[str, Any]] = []
         completed = []
         skipped = list(generated.result.skipped_processors)

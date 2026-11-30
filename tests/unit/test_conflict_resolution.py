@@ -657,7 +657,7 @@ def test_non_groq_base_url_does_not_trigger_the_groq_budget(monkeypatch):
 
     options = _conflict_resolution_completion_options()
 
-    assert "max_tokens" not in options
+    assert options["max_tokens"] == llm_settings.conflict_resolution_max_tokens
 
 
 @pytest.mark.unit
@@ -668,8 +668,8 @@ def test_capable_provider_gets_json_mode(monkeypatch):
     options = _conflict_resolution_completion_options()
 
     assert options["response_format"] == {"type": "json_object"}
-    # The budget override is Groq-specific and must not leak to other providers.
-    assert "max_tokens" not in options
+    # Other providers get the configured budget, not the Groq one, and no reasoning cap.
+    assert options["max_tokens"] == llm_settings.conflict_resolution_max_tokens
     assert "reasoning_effort" not in options
 
 
@@ -684,7 +684,7 @@ def test_provider_without_response_format_support_gets_no_options(monkeypatch):
     ):
         options = _conflict_resolution_completion_options()
 
-    assert options == {}
+    assert options == {"max_tokens": llm_settings.conflict_resolution_max_tokens}
 
 
 # =============================================================================
@@ -849,3 +849,79 @@ def test_persistently_invalid_reference_fails_closed(mock_completion, sample_rec
     with pytest.raises(EvolveException, match="after 3 attempts"):
         resolve_conflicts(sample_recorded_entities, sample_new_recorded_entities)
     assert mock_completion.call_count == 3
+
+
+# =============================================================================
+# Output budget and compact replies
+# =============================================================================
+
+
+@pytest.mark.unit
+def test_configured_budget_zero_sends_no_max_tokens(monkeypatch):
+    _set_conflict_model(monkeypatch, "gpt-4o", "openai")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setattr(llm_settings, "conflict_resolution_max_tokens", 0)
+
+    assert "max_tokens" not in _conflict_resolution_completion_options()
+
+
+@pytest.mark.unit
+def test_groq_keeps_its_own_budget_over_the_configured_one(monkeypatch):
+    _set_conflict_model(monkeypatch, "groq/openai/gpt-oss-120b", "groq")
+    monkeypatch.setattr(llm_settings, "conflict_resolution_max_tokens", 32000)
+
+    assert _conflict_resolution_completion_options()["max_tokens"] == _GROQ_GPT_OSS_CONFLICT_MAX_TOKENS
+
+
+@pytest.mark.unit
+@patch("altk_evolve.llm.conflict_resolution.conflict_resolution.completion")
+def test_none_decisions_may_omit_content(mock_completion, sample_recorded_entities, sample_new_recorded_entities):
+    """A NONE without content takes its target's text, for stored and incoming targets alike."""
+    reply = {
+        "entities": [
+            {"id": "entity_1", "type": "guideline", "event": "NONE", "incoming_ids": ["new_entity_1"]},
+            {"id": "entity_2", "type": "guideline", "event": "NONE", "incoming_ids": []},
+            {"id": "new_entity_1", "type": "guideline", "event": "NONE", "incoming_ids": []},
+        ]
+    }
+    mock_completion.return_value = _mock_reply(json.dumps(reply))
+
+    result = resolve_conflicts(sample_recorded_entities, sample_new_recorded_entities)
+
+    assert [update.content for update in result] == [
+        "Always use type hints in Python",
+        "Write unit tests for all functions",
+        "Use descriptive variable names",
+    ]
+    assert mock_completion.call_count == 1
+
+
+@pytest.mark.unit
+@patch("altk_evolve.llm.conflict_resolution.conflict_resolution.completion")
+def test_add_and_update_still_require_content(mock_completion, sample_recorded_entities, sample_new_recorded_entities):
+    reply = {"entities": [{"id": "entity_1", "type": "guideline", "event": "UPDATE", "incoming_ids": ["new_entity_1"]}]}
+    mock_completion.return_value = _mock_reply(json.dumps(reply))
+
+    with pytest.raises(EvolveException, match=r"after 3 attempts \(last error: ValidationError"):
+        resolve_conflicts(sample_recorded_entities, sample_new_recorded_entities)
+
+
+@pytest.mark.unit
+@patch("altk_evolve.llm.conflict_resolution.conflict_resolution.completion")
+def test_final_error_names_a_cut_off_reply(mock_completion, sample_recorded_entities, sample_new_recorded_entities):
+    """A caller that keeps only str(exception) must still see that the budget ran out."""
+    mock_completion.return_value = _mock_reply('{"entities": [{"id": "entity_1", "content": "unfinish', finish_reason="length")
+
+    with pytest.raises(EvolveException, match="last error: ValueError: Conflict resolution response was cut off"):
+        resolve_conflicts(sample_recorded_entities, sample_new_recorded_entities)
+    assert mock_completion.call_count == 3
+
+
+@pytest.mark.unit
+def test_prompt_no_longer_asks_for_old_entity_or_none_content(sample_recorded_entities, sample_new_recorded_entities):
+    prompt = get_update_entities_messages(
+        SimpleEntity.from_recorded_entities(sample_recorded_entities),
+        SimpleEntity.from_recorded_entities(sample_new_recorded_entities),
+    )
+    assert "old_entity" not in prompt
+    assert '"type": "guideline", "event" : "NONE"' in prompt
